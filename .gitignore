@@ -4,3 +4,4 @@ bench/results/*.csv
 bench/perf/out/
 *.retry
 .venv/
+__pycache__/

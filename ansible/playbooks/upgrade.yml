@@ -29,7 +29,7 @@
       changed_when: false
 
 - name: Rolling upgrade of agents
-  hosts: agents
+  hosts: agents:gpu_agents
   become: true
   serial: 1
   tasks:

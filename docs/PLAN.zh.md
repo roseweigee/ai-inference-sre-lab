@@ -20,6 +20,21 @@
 - [ ] 練習 `ansible/playbooks/upgrade.yml`、`decommission.yml`（rolling upgrade、節點下線）
 - [ ] 推到 GitHub，README 的 Results 填入實際數據
 
+## 現在就做：申請 GPU 配額（審核要時間）
+
+- [ ] GCP Console → IAM 與管理 → 配額：`GPUS_ALL_REGIONS` ≥ 1，所在區域的 `PREEMPTIBLE_NVIDIA_L4_GPUS` ≥ 1
+- [ ] 確認區域有 L4：`gcloud compute accelerator-types list --filter="name=nvidia-l4"`
+
+## 第二階段：GPU 節點（配額下來之後）
+
+- [ ] `infra/gcp-create-gpu.sh` 開 G2（L4）Spot VM，加進 inventory 的 `[gpu_agents]`
+- [ ] `make cluster` 讓它加入叢集，`make gpu-node` 安裝 GPU operator
+- [ ] `make gpu-smoke`：在 pod 裡看到 nvidia-smi
+- [ ] `make gpu-serve`：vLLM 跑在 GPU 上，用同一個壓測腳本比較 CPU 和 GPU
+- [ ] Grafana 加 GPU 使用率、顯存面板（DCGM 指標）
+- [ ] `make drill-gpu-pending`：照 runbook 排查 GPU pod 卡在 Pending
+- [ ] 用完馬上執行 `infra/gcp-destroy.sh`，GPU 機器很貴
+
 ## 完成後才寫進履歷
 
 完成一層打勾一層，只寫實際跑過的部分。

@@ -1,0 +1,49 @@
+# Phase 2: vLLM on the L4 GPU node. Runs alongside the CPU service so the two can be benchmarked side by side.
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: vllm-gpu
+  namespace: llm
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    nodeSelector: { accelerator: nvidia-l4 }
+    tolerations:
+      - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+    containers:
+      - name: kserve-container
+        image: vllm/vllm-openai:latest         # pin a version once it works
+        command: ["sh", "-c"]
+        args:
+          - >-
+            exec python3 -m vllm.entrypoints.openai.api_server
+            --model "$MODEL"
+            --port 8080
+            --api-key "$VLLM_API_KEY"
+            --max-model-len 4096
+            --gpu-memory-utilization 0.85
+        env:
+          - name: MODEL
+            value: Qwen/Qwen2.5-1.5B-Instruct    # fits comfortably in 24 GB
+          - name: VLLM_API_KEY
+            valueFrom:
+              secretKeyRef: { name: vllm-api-key, key: api-key }
+        ports:
+          - containerPort: 8080
+            name: http
+            protocol: TCP
+        resources:
+          requests: { cpu: "2", memory: 12Gi, nvidia.com/gpu: 1 }
+          limits:   { cpu: "6", memory: 24Gi, nvidia.com/gpu: 1 }
+        volumeMounts:
+          - { name: shm, mountPath: /dev/shm }
+        readinessProbe:
+          httpGet: { path: /health, port: 8080 }
+          initialDelaySeconds: 60
+          periodSeconds: 10
+    volumes:
+      - name: shm
+        emptyDir: { medium: Memory, sizeLimit: 2Gi }

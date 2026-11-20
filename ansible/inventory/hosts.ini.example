@@ -4,9 +4,14 @@ k3s-server ansible_host=<SERVER_PUBLIC_IP> private_ip=<SERVER_PRIVATE_IP>
 [agents]
 k3s-agent-1 ansible_host=<AGENT1_PUBLIC_IP> private_ip=<AGENT1_PRIVATE_IP>
 
+# Phase 2 (after GPU quota is approved) — leave empty until then
+[gpu_agents]
+# k3s-agent-gpu ansible_host=<GPU_PUBLIC_IP> private_ip=<GPU_PRIVATE_IP>
+
 [k3s:children]
 server
 agents
+gpu_agents
 
 [k3s:vars]
 ansible_user=ubuntu

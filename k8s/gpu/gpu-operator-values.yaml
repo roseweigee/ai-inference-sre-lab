@@ -1,0 +1,29 @@
+# NVIDIA GPU operator on k3s.
+# k3s ships its own containerd at non-default paths, so the toolkit must be pointed at them.
+toolkit:
+  env:
+    - name: CONTAINERD_CONFIG
+      value: /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl
+    - name: CONTAINERD_SOCKET
+      value: /run/k3s/containerd/containerd.sock
+    - name: CONTAINERD_RUNTIME_CLASS
+      value: nvidia
+    - name: CONTAINERD_SET_AS_DEFAULT
+      value: "true"
+
+driver:
+  enabled: true        # operator builds/loads the driver; if it fails on this kernel,
+                       # install the driver on the host and set this to false
+
+# GPU metrics for Prometheus (DCGM_FI_DEV_GPU_UTIL, DCGM_FI_DEV_FB_USED, ...)
+dcgmExporter:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+
+# The GPU node is tainted; operator daemonsets must tolerate it
+daemonsets:
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule

@@ -1,0 +1,66 @@
+# Phase 2: turn the joined GPU VM into a usable GPU node.
+# label + taint → NVIDIA GPU operator → wait for nvidia.com/gpu → nvidia-smi smoke test
+- name: Label and taint GPU nodes
+  hosts: server
+  become: true
+  tasks:
+    - name: Label (used by nodeSelector)
+      ansible.builtin.command: >
+        k3s kubectl label node {{ item }} accelerator=nvidia-l4 --overwrite
+      loop: "{{ groups['gpu_agents'] }}"
+
+    - name: Taint so only GPU workloads land here
+      ansible.builtin.command: >
+        k3s kubectl taint node {{ item }} nvidia.com/gpu=present:NoSchedule --overwrite
+      loop: "{{ groups['gpu_agents'] }}"
+
+- name: Install NVIDIA GPU operator and verify
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}/../.."
+  environment:
+    KUBECONFIG: "{{ kubeconfig_local }}"
+  tasks:
+    - name: NVIDIA helm repo
+      kubernetes.core.helm_repository:
+        name: nvidia
+        repo_url: https://helm.ngc.nvidia.com/nvidia
+
+    - name: GPU operator (driver + container toolkit + device plugin + DCGM exporter)
+      kubernetes.core.helm:
+        name: gpu-operator
+        chart_ref: nvidia/gpu-operator
+        release_namespace: gpu-operator
+        create_namespace: true
+        values_files: ["{{ repo_root }}/k8s/gpu/gpu-operator-values.yaml"]
+        wait: false
+
+    - name: Wait until the node advertises nvidia.com/gpu (driver build can take ~10 min)
+      ansible.builtin.shell: >
+        kubectl get node {{ item }} -o jsonpath='{.status.allocatable.nvidia\.com/gpu}'
+      register: gpus
+      until: gpus.stdout | default('0', true) | int >= 1
+      retries: 60
+      delay: 20
+      loop: "{{ groups['gpu_agents'] }}"
+      changed_when: false
+
+    - name: Smoke test — run nvidia-smi in a pod
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ repo_root }}/k8s/gpu/smoke-test.yaml"
+        wait: true
+        wait_condition: { type: Ready, status: "False", reason: PodCompleted }
+        wait_timeout: 300
+      failed_when: false
+
+    - name: Show nvidia-smi output
+      ansible.builtin.command: kubectl -n gpu-operator logs gpu-smoke-test
+      register: smi
+      changed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        var: smi.stdout_lines

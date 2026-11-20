@@ -46,8 +46,8 @@
       ansible.builtin.set_fact:
         k3s_token: "{{ node_token.content | b64decode | trim }}"
 
-- name: Join agents
-  hosts: agents
+- name: Join agents (CPU and GPU)
+  hosts: agents:gpu_agents
   become: true
   tasks:
     - name: Install k3s agent

@@ -1,0 +1,18 @@
+# Drill: a pod asks for more GPUs than any node has → stuck Pending.
+# Same symptom appears when the GPU operator/device plugin is broken (node advertises 0 GPUs).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-pending-demo
+  namespace: llm
+  labels: { drill: gpu-pending }
+spec:
+  nodeSelector: { accelerator: nvidia-l4 }
+  tolerations:
+    - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+  containers:
+    - name: cuda
+      image: nvidia/cuda:12.4.1-base-ubuntu22.04
+      command: ["sleep", "infinity"]
+      resources:
+        limits: { nvidia.com/gpu: 2 }     # the L4 node has only 1

@@ -63,6 +63,29 @@ make drill-oom
 ./infra/gcp-destroy.sh
 ```
 
+## Phase 2: GPU node (NVIDIA L4)
+
+Added after GPU quota is approved; the CPU path above keeps working unchanged.
+
+```
+GCP ─► VM g2-standard-8 (1x L4) ─► joins k3s as a worker ─► label accelerator=nvidia-l4 + taint nvidia.com/gpu
+                                                          └─► NVIDIA GPU operator: driver, toolkit, device plugin, DCGM exporter
+                                                          └─► vLLM pod requests nvidia.com/gpu: 1
+```
+
+```bash
+./infra/gcp-create-gpu.sh          # check quota first (see script header)
+# add the VM under [gpu_agents] in the inventory
+make cluster                        # joins the new node (idempotent for existing ones)
+make gpu-node                       # label/taint + GPU operator + wait for nvidia.com/gpu
+make gpu-smoke                      # nvidia-smi inside a pod
+make gpu-serve                      # vLLM on GPU, next to the CPU service
+make drill-gpu-pending              # Pending drill → chaos/runbooks/RUNBOOK-GPU-PENDING.md
+```
+
+GPU panels: `DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_GPU_TEMP`.
+The benchmark script runs unchanged against `vllm-gpu-predictor`, giving a CPU vs GPU comparison on the same model family.
+
 ## Key PromQL (Grafana panels)
 
 | Panel | Query |
@@ -77,7 +100,7 @@ make drill-oom
 
 ## Known limitations
 
-- CPU inference only (no GPU). The goal is the SRE workflow, not raw throughput.
+- Phase 1 is CPU inference only; Phase 2 adds a single L4 GPU node. The goal is the SRE workflow, not raw throughput.
 - Cloud VMs may not expose all hardware performance counters; `bench/perf/check-counters.sh` checks what is available
   before any profiling claims are made. Results that rely on unavailable counters are not reported.
 - Vault runs in dev mode for the lab — not a production setup.

@@ -1,0 +1,6 @@
+kubeconfig
+ansible/inventory/hosts.ini
+bench/results/*.csv
+bench/perf/out/
+*.retry
+.venv/

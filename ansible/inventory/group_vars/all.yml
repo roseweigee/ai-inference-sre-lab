@@ -1,0 +1,13 @@
+k3s_version: v1.30.6+k3s1          # bump this and run `make upgrade` to practise a rolling upgrade
+k3s_server_ip: "{{ hostvars[groups['server'][0]].private_ip }}"
+k3s_server_public_ip: "{{ hostvars[groups['server'][0]].ansible_host }}"
+
+kubeconfig_local: "{{ playbook_dir }}/../../kubeconfig"
+
+# Vault (dev mode in-cluster, port-forwarded to localhost by deploy-stack.yml)
+vault_addr: http://127.0.0.1:8200
+vault_token: root                   # dev-mode root token — lab only
+vault_secret_path: secret/data/vllm
+
+# Inference
+inference_namespace: llm

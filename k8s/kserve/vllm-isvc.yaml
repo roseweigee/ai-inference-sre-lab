@@ -1,0 +1,46 @@
+# vLLM (CPU backend) served through KServe in RawDeployment mode.
+# TODO before first run: set the image and model you already used in the kind / OpenShift AI lab.
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: vllm-cpu
+  namespace: llm
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+spec:
+  predictor:
+    minReplicas: 1
+    maxReplicas: 1
+    containers:
+      - name: kserve-container
+        image: REPLACE_WITH_VLLM_CPU_IMAGE        # same CPU build as the earlier lab
+        command: ["sh", "-c"]
+        args:
+          - >-
+            exec python3 -m vllm.entrypoints.openai.api_server
+            --model "$MODEL"
+            --port 8080
+            --api-key "$VLLM_API_KEY"
+            --max-model-len 2048
+        env:
+          - name: MODEL
+            value: Qwen/Qwen2.5-0.5B-Instruct       # small model; change to what you used before
+          - name: VLLM_API_KEY
+            valueFrom:
+              secretKeyRef: { name: vllm-api-key, key: api-key }   # synced from Vault by Ansible
+          # ---- tuning knobs compared in bench/experiments.sh ----
+          - name: VLLM_CPU_KVCACHE_SPACE
+            value: "4"                              # GiB of KV cache
+          - name: VLLM_CPU_OMP_THREADS_BIND
+            value: "all"                            # e.g. "0-3" to pin to specific cores
+        ports:
+          - containerPort: 8080
+            name: http
+            protocol: TCP
+        resources:                                  # keep limits — the OOM drill shows why
+          requests: { cpu: "4", memory: 8Gi }
+          limits:   { cpu: "6", memory: 12Gi }
+        readinessProbe:
+          httpGet: { path: /health, port: 8080 }
+          initialDelaySeconds: 30
+          periodSeconds: 10

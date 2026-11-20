@@ -1,0 +1,122 @@
+# Deploy the platform stack from your laptop via the fetched kubeconfig.
+- name: Deploy observability, Vault, KServe and vLLM
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}/../.."
+    kserve_version: v0.14.1          # confirm latest compatible release before running
+    cert_manager_version: v1.16.2
+  environment:
+    KUBECONFIG: "{{ kubeconfig_local }}"
+  tasks:
+    - name: Helm repos
+      kubernetes.core.helm_repository:
+        name: "{{ item.name }}"
+        repo_url: "{{ item.url }}"
+      loop:
+        - { name: prometheus-community, url: https://prometheus-community.github.io/helm-charts }
+        - { name: grafana, url: https://grafana.github.io/helm-charts }
+        - { name: hashicorp, url: https://helm.releases.hashicorp.com }
+        - { name: jetstack, url: https://charts.jetstack.io }
+
+    # ---------- Layer 3: observability ----------
+    - name: kube-prometheus-stack
+      kubernetes.core.helm:
+        name: monitoring
+        chart_ref: prometheus-community/kube-prometheus-stack
+        release_namespace: monitoring
+        create_namespace: true
+        values_files: ["{{ repo_root }}/k8s/observability/kube-prometheus-values.yaml"]
+        wait: true
+
+    - name: Loki (single binary) + Promtail
+      kubernetes.core.helm:
+        name: loki
+        chart_ref: grafana/loki
+        release_namespace: monitoring
+        values_files: ["{{ repo_root }}/k8s/observability/loki-values.yaml"]
+        wait: true
+
+    - name: Promtail
+      kubernetes.core.helm:
+        name: promtail
+        chart_ref: grafana/promtail
+        release_namespace: monitoring
+        values:
+          config:
+            clients:
+              - url: http://loki-gateway.monitoring.svc/loki/api/v1/push
+
+    # ---------- Layer 2: Vault ----------
+    - name: Vault (dev mode — lab only)
+      kubernetes.core.helm:
+        name: vault
+        chart_ref: hashicorp/vault
+        release_namespace: vault
+        create_namespace: true
+        values_files: ["{{ repo_root }}/k8s/vault/vault-values.yaml"]
+        wait: true
+
+    # ---------- Layer 2: KServe (RawDeployment, no Knative/Istio) ----------
+    - name: cert-manager (required by KServe webhooks)
+      kubernetes.core.helm:
+        name: cert-manager
+        chart_ref: jetstack/cert-manager
+        chart_version: "{{ cert_manager_version }}"
+        release_namespace: cert-manager
+        create_namespace: true
+        values: { crds: { enabled: true } }
+        wait: true
+
+    - name: KServe CRDs
+      kubernetes.core.helm:
+        name: kserve-crd
+        chart_ref: oci://ghcr.io/kserve/charts/kserve-crd
+        chart_version: "{{ kserve_version }}"
+        release_namespace: kserve
+        create_namespace: true
+        wait: true
+
+    - name: KServe controller in RawDeployment mode
+      kubernetes.core.helm:
+        name: kserve
+        chart_ref: oci://ghcr.io/kserve/charts/kserve
+        chart_version: "{{ kserve_version }}"
+        release_namespace: kserve
+        values:
+          kserve:
+            controller:
+              deploymentMode: RawDeployment
+        wait: true
+
+    - name: Inference namespace
+      kubernetes.core.k8s:
+        api_version: v1
+        kind: Namespace
+        name: "{{ inference_namespace }}"
+
+- name: Put API key into Vault and sync it to a K8s Secret
+  ansible.builtin.import_playbook: vault-secret.yml
+
+- name: Deploy vLLM InferenceService and monitoring hooks
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}/../.."
+  environment:
+    KUBECONFIG: "{{ kubeconfig_local }}"
+  tasks:
+    - name: Apply vLLM InferenceService + PodMonitor
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ item }}"
+      loop:
+        - "{{ repo_root }}/k8s/kserve/vllm-isvc.yaml"
+        - "{{ repo_root }}/k8s/observability/vllm-podmonitor.yaml"
+
+    - name: Wait for InferenceService Ready
+      ansible.builtin.command: >
+        kubectl -n {{ inference_namespace }} wait isvc/vllm-cpu --for=condition=Ready --timeout=900s
+      changed_when: false

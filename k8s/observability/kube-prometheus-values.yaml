@@ -1,0 +1,40 @@
+grafana:
+  adminPassword: change-me-lab
+  additionalDataSources:
+    - name: Loki
+      type: loki
+      url: http://loki-gateway.monitoring.svc
+      access: proxy
+
+prometheus:
+  prometheusSpec:
+    # pick up PodMonitors/ServiceMonitors from any namespace, not only Helm-labelled ones
+    podMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelectorNilUsesHelmValues: false
+    retention: 3d
+
+# k3s embeds these components; scraping them the default way just produces noisy alerts
+kubeEtcd: { enabled: false }
+kubeControllerManager: { enabled: false }
+kubeScheduler: { enabled: false }
+kubeProxy: { enabled: false }
+
+additionalPrometheusRulesMap:
+  inference-slo:
+    groups:
+      - name: inference
+        rules:
+          - alert: VLLMHighP95Latency
+            expr: histogram_quantile(0.95, sum(rate(vllm:e2e_request_latency_seconds_bucket[5m])) by (le)) > 10
+            for: 5m
+            labels: { severity: warning }
+            annotations: { summary: "vLLM p95 latency > 10s for 5m" }
+          - alert: VLLMQueueBuildingUp
+            expr: vllm:num_requests_waiting > 5
+            for: 2m
+            labels: { severity: warning }
+            annotations: { summary: "vLLM request queue is building up" }
+          - alert: PodOOMKilled
+            expr: increase(kube_pod_container_status_restarts_total[5m]) > 0 and on (namespace, pod, container) kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+            labels: { severity: critical }
+            annotations: { summary: "{{ $labels.namespace }}/{{ $labels.pod }} was OOMKilled" }

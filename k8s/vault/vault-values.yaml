@@ -1,0 +1,7 @@
+# Dev mode: in-memory, auto-unsealed, root token "root". Lab only — never production.
+server:
+  dev:
+    enabled: true
+    devRootToken: root
+injector:
+  enabled: false     # secrets are synced by Ansible (vault-secret.yml) instead of the agent injector

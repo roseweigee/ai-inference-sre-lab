@@ -1,0 +1,32 @@
+# Safely remove a node: drain → delete from cluster → uninstall k3s.
+# usage: make decommission NODE=k3s-agent-1
+- name: Drain and remove from cluster
+  hosts: server
+  become: true
+  tasks:
+    - name: Drain
+      ansible.builtin.command: >
+        k3s kubectl drain {{ target_node }}
+        --ignore-daemonsets --delete-emptydir-data --timeout=300s
+
+    - name: Confirm workloads rescheduled (no pods left except DaemonSets)
+      ansible.builtin.shell: >
+        k3s kubectl get pods -A --field-selector spec.nodeName={{ target_node }} -o json |
+        jq '[.items[] | select(.metadata.ownerReferences[0].kind != "DaemonSet")] | length'
+      register: left
+      until: left.stdout | int == 0
+      retries: 20
+      delay: 10
+      changed_when: false
+
+    - name: Delete node object
+      ansible.builtin.command: k3s kubectl delete node {{ target_node }}
+
+- name: Uninstall k3s on the node
+  hosts: "{{ target_node }}"
+  become: true
+  tasks:
+    - name: Uninstall agent
+      ansible.builtin.command: /usr/local/bin/k3s-agent-uninstall.sh
+      args:
+        removes: /usr/local/bin/k3s-agent-uninstall.sh

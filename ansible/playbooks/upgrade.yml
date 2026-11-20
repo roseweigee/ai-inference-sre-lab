@@ -1,0 +1,63 @@
+# Rolling k3s upgrade, one node at a time: cordon+drain → upgrade → wait Ready → uncordon.
+# Bump k3s_version in group_vars/all.yml first.
+- name: Upgrade server first
+  hosts: server
+  become: true
+  tasks:
+    - name: Read node token (needed to re-run the agent installer)
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: node_token
+
+    - name: Share token with agents
+      ansible.builtin.set_fact:
+        k3s_token: "{{ node_token.content | b64decode | trim }}"
+
+    - name: Upgrade k3s server binary
+      ansible.builtin.shell: >
+        curl -sfL https://get.k3s.io |
+        INSTALL_K3S_VERSION={{ k3s_version }}
+        sh -s - server --tls-san {{ k3s_server_public_ip }} --node-ip {{ private_ip }}
+        --disable traefik --write-kubeconfig-mode 644
+
+    - name: Wait for API
+      ansible.builtin.command: k3s kubectl get --raw /readyz
+      register: ready
+      until: ready.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+
+- name: Rolling upgrade of agents
+  hosts: agents
+  become: true
+  serial: 1
+  tasks:
+    - name: Drain node
+      ansible.builtin.command: >
+        k3s kubectl drain {{ inventory_hostname }}
+        --ignore-daemonsets --delete-emptydir-data --timeout=300s
+      delegate_to: "{{ groups['server'][0] }}"
+
+    - name: Upgrade k3s agent
+      ansible.builtin.shell: >
+        curl -sfL https://get.k3s.io |
+        INSTALL_K3S_VERSION={{ k3s_version }}
+        K3S_URL=https://{{ k3s_server_ip }}:6443
+        K3S_TOKEN={{ hostvars[groups['server'][0]].k3s_token }}
+        sh -s - agent --node-ip {{ private_ip }}
+
+    - name: Wait for node Ready with new version
+      ansible.builtin.shell: >
+        k3s kubectl get node {{ inventory_hostname }}
+        -o jsonpath='{.status.nodeInfo.kubeletVersion} {.status.conditions[?(@.type=="Ready")].status}'
+      register: st
+      until: k3s_version in st.stdout and 'True' in st.stdout
+      retries: 30
+      delay: 10
+      delegate_to: "{{ groups['server'][0] }}"
+      changed_when: false
+
+    - name: Uncordon
+      ansible.builtin.command: k3s kubectl uncordon {{ inventory_hostname }}
+      delegate_to: "{{ groups['server'][0] }}"

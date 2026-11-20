@@ -1,0 +1,43 @@
+# Run node-level profiling on the node hosting the vLLM pod while bench/loadtest.py generates load.
+# Start the load test in another terminal first.
+- name: Profile the inference node
+  hosts: agents
+  become: true
+  vars:
+    duration: 60
+    out_dir: /tmp/perf-out
+  tasks:
+    - name: Prepare output dir
+      ansible.builtin.file:
+        path: "{{ out_dir }}"
+        state: directory
+
+    - name: Copy profiling scripts
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../bench/perf/"
+        dest: /opt/perf/
+        mode: "0755"
+
+    - name: Check which hardware counters this VM exposes
+      ansible.builtin.command: /opt/perf/check-counters.sh
+      register: counters
+      changed_when: false
+
+    - name: Show counter availability
+      ansible.builtin.debug:
+        var: counters.stdout_lines
+
+    - name: System-wide perf stat during load
+      ansible.builtin.command: /opt/perf/perf-stat.sh {{ duration }} {{ out_dir }}
+      changed_when: false
+
+    - name: AMD uProf (only if installed — see bench/perf/UPROF.md)
+      ansible.builtin.command: /opt/perf/uprof-collect.sh {{ duration }} {{ out_dir }}
+      changed_when: false
+      failed_when: false
+
+    - name: Fetch results
+      ansible.posix.synchronize:
+        mode: pull
+        src: "{{ out_dir }}/"
+        dest: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}/"

@@ -1,0 +1,73 @@
+# Build the cluster: common prep → k3s server → join agents
+- name: Common node prep
+  hosts: k3s
+  become: true
+  tasks:
+    - name: Base packages (incl. tools used by the profiling layer)
+      ansible.builtin.apt:
+        name: [curl, numactl, linux-tools-common, "linux-tools-{{ ansible_kernel }}", jq]
+        update_cache: true
+
+    - name: Disable swap (kubelet requirement)
+      ansible.builtin.command: swapoff -a
+      changed_when: false
+
+    - name: Record CPU model and NUMA layout (evidence for the benchmark report)
+      ansible.builtin.shell: lscpu | grep -E 'Model name|Socket|NUMA|Thread|Core'
+      register: cpuinfo
+      changed_when: false
+
+    - name: Show CPU info
+      ansible.builtin.debug:
+        var: cpuinfo.stdout_lines
+
+- name: Install k3s server
+  hosts: server
+  become: true
+  tasks:
+    - name: Install k3s server
+      ansible.builtin.shell: >
+        curl -sfL https://get.k3s.io |
+        INSTALL_K3S_VERSION={{ k3s_version }}
+        sh -s - server
+        --tls-san {{ k3s_server_public_ip }}
+        --node-ip {{ private_ip }}
+        --disable traefik
+        --write-kubeconfig-mode 644
+      args:
+        creates: /usr/local/bin/k3s
+
+    - name: Read node token
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: node_token
+
+    - name: Share token with agents
+      ansible.builtin.set_fact:
+        k3s_token: "{{ node_token.content | b64decode | trim }}"
+
+- name: Join agents
+  hosts: agents
+  become: true
+  tasks:
+    - name: Install k3s agent
+      ansible.builtin.shell: >
+        curl -sfL https://get.k3s.io |
+        INSTALL_K3S_VERSION={{ k3s_version }}
+        K3S_URL=https://{{ k3s_server_ip }}:6443
+        K3S_TOKEN={{ hostvars[groups['server'][0]].k3s_token }}
+        sh -s - agent --node-ip {{ private_ip }}
+      args:
+        creates: /usr/local/bin/k3s-agent-uninstall.sh
+
+- name: Verify all nodes are Ready
+  hosts: server
+  become: true
+  tasks:
+    - name: Wait for nodes
+      ansible.builtin.command: k3s kubectl get nodes --no-headers
+      register: nodes
+      until: nodes.stdout_lines | length == groups['k3s'] | length and 'NotReady' not in nodes.stdout
+      retries: 30
+      delay: 10
+      changed_when: false

@@ -1,0 +1,8 @@
+NAME        	NAMESPACE   	REVISION	UPDATED                             	STATUS  	CHART                       	APP VERSION
+cert-manager	cert-manager	1       	2026-11-29 17:21:38.885113 +0800 CST	deployed	cert-manager-v1.16.2        	v1.16.2    
+kserve      	kserve      	3       	2026-11-29 17:32:02.613839 +0800 CST	deployed	kserve-v0.14.1              	           
+kserve-crd  	kserve      	1       	2026-11-29 17:22:12.359695 +0800 CST	deployed	kserve-crd-v0.14.1          	           
+loki        	monitoring  	1       	2026-11-29 17:20:41.381081 +0800 CST	deployed	loki-7.7.0                  	3.6.20     
+monitoring  	monitoring  	1       	2026-11-29 17:19:39.670214 +0800 CST	deployed	kube-prometheus-stack-93.4.1	v0.95.2    
+promtail    	monitoring  	1       	2026-11-29 17:21:34.851728 +0800 CST	deployed	promtail-6.17.1             	3.5.1      
+vault       	vault       	1       	2026-11-29 17:21:36.425085 +0800 CST	deployed	vault-0.34.1                	2.0.4      

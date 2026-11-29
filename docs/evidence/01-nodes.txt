@@ -1,0 +1,3 @@
+NAME                                                      STATUS   ROLES                  AGE    VERSION        INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION   CONTAINER-RUNTIME
+k3s-agent-1.asia-east1-b.c.rhosyn-sre-lab-2611.internal   Ready    <none>                 110s   v1.30.6+k3s1   10.140.0.3    <none>        Ubuntu 24.04.5 LTS   7.0.0-1018-gcp   containerd://1.7.22-k3s1
+k3s-server.asia-east1-b.c.rhosyn-sre-lab-2611.internal    Ready    control-plane,master   118s   v1.30.6+k3s1   10.140.0.2    <none>        Ubuntu 24.04.5 LTS   7.0.0-1018-gcp   containerd://1.7.22-k3s1

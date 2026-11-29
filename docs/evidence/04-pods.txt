@@ -1,0 +1,4 @@
+NAMESPACE     NAME                                      READY   STATUS    RESTARTS   AGE
+kube-system   coredns-7b98449c4-8f252                   1/1     Running   0          3m59s
+kube-system   local-path-provisioner-595dcfc56f-nwxv7   1/1     Running   0          3m59s
+kube-system   metrics-server-cdcc87586-jqmcc            1/1     Running   0          3m59s

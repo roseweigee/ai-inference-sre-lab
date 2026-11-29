@@ -1,0 +1,5 @@
+NAME                                      READY   STATUS    RESTARTS   AGE
+pod/vllm-cpu-predictor-78449c779f-md8xd   1/1     Running   0          4m6s
+
+NAME                                          URL                               READY   PREV   LATEST   PREVROLLEDOUTREVISION   LATESTREADYREVISION   AGE
+inferenceservice.serving.kserve.io/vllm-cpu   http://vllm-cpu-llm.example.com   True                                                                  9m23s

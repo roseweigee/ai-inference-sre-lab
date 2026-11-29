@@ -1,0 +1,4 @@
+Model name:                              AMD EPYC 9B14
+Thread(s) per core:                      2
+Core(s) per socket:                      4
+Socket(s):                               1

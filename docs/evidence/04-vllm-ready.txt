@@ -1,5 +1,5 @@
-NAME                                      READY   STATUS    RESTARTS   AGE
-pod/vllm-cpu-predictor-78449c779f-md8xd   1/1     Running   0          4m6s
+NAME                                      READY   STATUS    RESTARTS   AGE   IP           NODE                                                     NOMINATED NODE   READINESS GATES
+pod/vllm-cpu-predictor-78449c779f-md8xd   1/1     Running   0          40m   10.42.1.17   k3s-server.asia-east1-b.c.rhosyn-sre-lab-2611.internal   <none>           <none>
 
 NAME                                          URL                               READY   PREV   LATEST   PREVROLLEDOUTREVISION   LATESTREADYREVISION   AGE
-inferenceservice.serving.kserve.io/vllm-cpu   http://vllm-cpu-llm.example.com   True                                                                  9m23s
+inferenceservice.serving.kserve.io/vllm-cpu   http://vllm-cpu-llm.example.com   True                                                                  45m

@@ -88,7 +88,16 @@
           kserve:
             controller:
               deploymentMode: RawDeployment
+            modelmesh:
+              enabled: false
         wait: true
+      # First install races cert-manager: the chart applies ClusterServingRuntimes before cainjector
+      # has written the CA into KServe's webhook config ("unable to parse bytes as PEM block").
+      # A retry a few seconds later succeeds once the CA is injected.
+      register: kserve_install
+      retries: 5
+      delay: 20
+      until: kserve_install is succeeded
 
     - name: Inference namespace
       kubernetes.core.k8s:

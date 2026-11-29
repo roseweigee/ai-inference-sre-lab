@@ -10,7 +10,7 @@ OUT=bench/results/experiments.csv
 
 # label | VLLM_CPU_OMP_THREADS_BIND | cpu limit
 EXPERIMENTS=(
-  "bind-all|all|6"
+  "bind-auto|auto|6"
   "pin-0-3|0-3|6"
   "pin-0-5|0-5|6"
   "pin-0-3-limit4|0-3|4"

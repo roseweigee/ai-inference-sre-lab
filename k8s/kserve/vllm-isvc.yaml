@@ -13,7 +13,7 @@ spec:
     maxReplicas: 1
     containers:
       - name: kserve-container
-        image: REPLACE_WITH_VLLM_CPU_IMAGE        # same CPU build as the earlier lab
+        image: vllm/vllm-openai-cpu:v0.24.0-x86_64        # same CPU build as the earlier lab
         command: ["sh", "-c"]
         args:
           - >-
@@ -32,7 +32,7 @@ spec:
           - name: VLLM_CPU_KVCACHE_SPACE
             value: "4"                              # GiB of KV cache
           - name: VLLM_CPU_OMP_THREADS_BIND
-            value: "all"                            # e.g. "0-3" to pin to specific cores
+            value: "auto"                            # e.g. "0-3" to pin to specific cores
         ports:
           - containerPort: 8080
             name: http

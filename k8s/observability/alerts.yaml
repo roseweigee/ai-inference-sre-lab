@@ -1,0 +1,122 @@
+# Alerting rules + SLO for the vLLM service.
+# The `release: monitoring` label is what kube-prometheus-stack's ruleSelector looks for (release name = monitoring).
+#
+# SLO: 95% of requests finish in under 5 s, measured over 30 days  →  error budget = 5% of requests.
+# Burn-rate alerts follow the multi-window pattern from the Google SRE Workbook:
+#   fast burn: 14.4× budget over 1h AND 5m   → page
+#   slow burn:  6×   budget over 6h AND 30m  → ticket
+# Bucket boundary: vLLM's e2e latency histogram has a 5.0 s bucket; confirm with
+#   vllm:e2e_request_latency_seconds_bucket{le="5.0"}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: lab-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    # ---------------- SLI recording rules ----------------
+    - name: vllm-slo-recording
+      interval: 30s
+      rules:
+        - record: vllm:slo_bad_ratio:rate5m
+          expr: |
+            1 - (
+              sum(rate(vllm:e2e_request_latency_seconds_bucket{le="5.0"}[5m]))
+              /
+              sum(rate(vllm:e2e_request_latency_seconds_count[5m]))
+            )
+        - record: vllm:slo_bad_ratio:rate30m
+          expr: |
+            1 - (
+              sum(rate(vllm:e2e_request_latency_seconds_bucket{le="5.0"}[30m]))
+              /
+              sum(rate(vllm:e2e_request_latency_seconds_count[30m]))
+            )
+        - record: vllm:slo_bad_ratio:rate1h
+          expr: |
+            1 - (
+              sum(rate(vllm:e2e_request_latency_seconds_bucket{le="5.0"}[1h]))
+              /
+              sum(rate(vllm:e2e_request_latency_seconds_count[1h]))
+            )
+        - record: vllm:slo_bad_ratio:rate6h
+          expr: |
+            1 - (
+              sum(rate(vllm:e2e_request_latency_seconds_bucket{le="5.0"}[6h]))
+              /
+              sum(rate(vllm:e2e_request_latency_seconds_count[6h]))
+            )
+        - record: vllm:latency_p95_seconds:5m
+          expr: histogram_quantile(0.95, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[5m])))
+
+    # ---------------- vLLM service ----------------
+    - name: vllm
+      rules:
+        - alert: VLLMDown
+          expr: absent(up{job="llm/vllm"} == 1)
+          for: 2m
+          labels: { severity: critical }
+          annotations:
+            summary: vLLM is not being scraped (pod down or not ready)
+            runbook: chaos/runbooks/RUNBOOK-NODE-DOWN.md
+
+        - alert: VLLMErrorBudgetFastBurn
+          expr: |
+            vllm:slo_bad_ratio:rate1h > (14.4 * 0.05)
+            and
+            vllm:slo_bad_ratio:rate5m > (14.4 * 0.05)
+          for: 2m
+          labels: { severity: critical }
+          annotations:
+            summary: "Latency SLO burning fast: {{ $value | humanizePercentage }} of requests over 5 s"
+            runbook: chaos/runbooks/RUNBOOK-VLLM-SLO.md
+
+        - alert: VLLMErrorBudgetSlowBurn
+          expr: |
+            vllm:slo_bad_ratio:rate6h > (6 * 0.05)
+            and
+            vllm:slo_bad_ratio:rate30m > (6 * 0.05)
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Latency SLO burning slowly: {{ $value | humanizePercentage }} of requests over 5 s"
+            runbook: chaos/runbooks/RUNBOOK-VLLM-SLO.md
+
+        - alert: VLLMRequestsQueueing
+          expr: sum(vllm:num_requests_waiting) > 0
+          for: 2m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $value }} requests waiting: the replica is saturated"
+            runbook: chaos/runbooks/RUNBOOK-VLLM-SLO.md
+
+    # ---------------- workloads and nodes ----------------
+    - name: workloads
+      rules:
+        - alert: PodOOMKilled
+          expr: |
+            (kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1)
+            and on (namespace, pod, container)
+            (increase(kube_pod_container_status_restarts_total[10m]) > 0)
+          labels: { severity: critical }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) was OOMKilled"
+            runbook: chaos/runbooks/RUNBOOK-OOM.md
+
+        - alert: NodeNotReady
+          expr: kube_node_status_condition{condition="Ready", status="true"} == 0
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "Node {{ $labels.node }} is NotReady"
+            runbook: chaos/runbooks/RUNBOOK-NODE-DOWN.md
+
+        - alert: PodPendingTooLong
+          expr: sum by (namespace, pod) (kube_pod_status_phase{phase="Pending"}) == 1
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} has been Pending for 5 min (no node fits)"
+            runbook: chaos/runbooks/RUNBOOK-NODE-DOWN.md

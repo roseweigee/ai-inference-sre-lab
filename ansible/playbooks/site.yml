@@ -71,3 +71,12 @@
       retries: 30
       delay: 10
       changed_when: false
+
+    # Issue 10: keep workloads off the control plane. NoSchedule does not evict pods already running there;
+    # `make isolate-control-plane` also restarts vLLM so it moves to an agent.
+    - name: Taint the server node so workloads land on agents only
+      ansible.builtin.command: >
+        k3s kubectl taint nodes -l node-role.kubernetes.io/control-plane=true
+        node-role.kubernetes.io/control-plane=:NoSchedule --overwrite
+      register: taint
+      changed_when: "'not modified' not in taint.stdout"

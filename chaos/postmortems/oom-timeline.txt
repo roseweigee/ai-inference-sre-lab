@@ -1,0 +1,5 @@
+10:53:46 演練開始
+10:56:27 告警觸發 PodOOMKilled
+10:57:19 開始修復：memory limit 128Mi -> 384Mi
+10:59:37 驗證：pod Running，不再重啟
+11:00:30 確認告警已解除（PodOOMKilled inactive）

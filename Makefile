@@ -2,7 +2,7 @@ ANSIBLE := ansible-playbook -i ansible/inventory/hosts.ini
 export KUBECONFIG := $(CURDIR)/kubeconfig
 export ANSIBLE_CONFIG := $(CURDIR)/ansible/ansible.cfg
 
-.PHONY: cluster kubeconfig stack vault-secret bench profile drill-oom upgrade decommission gpu-node gpu-smoke gpu-serve drill-gpu-pending
+.PHONY: cluster kubeconfig stack vault-secret bench profile drill-oom upgrade alerts isolate-control-plane experiments drill-node-down drill-node-up decommission gpu-node gpu-smoke gpu-serve drill-gpu-pending
 
 cluster:
 	$(ANSIBLE) ansible/playbooks/site.yml
@@ -25,6 +25,26 @@ profile:
 drill-oom:
 	kubectl apply -f chaos/oom-demo.yaml
 	@echo "Now follow chaos/runbooks/RUNBOOK-OOM.md"
+
+# ---------- SRE layer: alerts, isolation, drills, tuning ----------
+alerts:
+	kubectl apply -f k8s/observability/alerts.yaml
+	kubectl -n monitoring get prometheusrule lab-alerts
+
+isolate-control-plane:
+	kubectl taint nodes -l node-role.kubernetes.io/control-plane=true node-role.kubernetes.io/control-plane=:NoSchedule --overwrite
+	kubectl -n llm rollout restart deploy/vllm-cpu-predictor
+	kubectl -n llm rollout status deploy/vllm-cpu-predictor --timeout=900s
+	kubectl -n llm get pods -o wide
+
+experiments:
+	./bench/experiments.sh
+
+drill-node-down:
+	./chaos/node-down.sh stop
+
+drill-node-up:
+	./chaos/node-down.sh start
 
 upgrade:
 	$(ANSIBLE) ansible/playbooks/upgrade.yml

@@ -38,6 +38,20 @@ kubectl -n llm describe pod <new-pod> | sed -n '/Events/,$p'
 - `kubectl get nodes` all Ready; vLLM pod `1/1 Running`; `curl` with the key returns 200.
 - `NodeNotReady` and `VLLMDown` resolve in Alertmanager.
 
+## 5a. If `NodeNotReady` does not resolve: check for a stale Node object
+Found in the 2026-11-30 drill: after a reboot the VM's hostname changed (FQDN → short name), so k3s
+registered it as a **new** node and the old Node object stayed NotReady forever.
+```bash
+kubectl get nodes            # same machine listed twice? one Ready (new name), one NotReady (old name, old AGE)
+kubectl get pods -A -o wide | grep Terminating   # pods bound to the old name are stuck here
+```
+Confirm the NotReady entry is the same machine (same internal IP in `kubectl describe node`) and that the
+VM it names no longer exists under that name, then:
+```bash
+kubectl delete node <old-node-name>
+```
+Pods bound to it are released. Permanent fix: pin the name with `--node-name` at install time.
+
 ## 6. Follow up
 - Record detect / mitigate / recover times in a postmortem (`chaos/postmortems/TEMPLATE.md`).
 - Capacity question to answer: what is N+1 for this service? With one worker, any node loss = outage.

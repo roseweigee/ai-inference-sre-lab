@@ -1,0 +1,14 @@
+14:39:36 DRILL START: stopping k3s-agent-1
+14:40:33 VM stopped
+14:45:36 告警觸發 NodeNotReady、VLLMDown；同時出現約 20 個內建告警（告警風暴）
+14:47:25 vLLM 被驅逐，新 pod Pending
+14:48:40 vLLM 被驅逐，新 pod Pending
+14:49:50 告警觸發 PodPendingTooLong
+14:50:43 確認 PodPendingTooLong 變紅
+14:52:24 確認 PodPendingTooLong 變紅
+14:53:23 MITIGATION: starting k3s-agent-1
+14:53:31 VM started (note: the external IP may have changed; check gcloud compute instances list)
+14:56:28 節點 Ready，vLLM 1/1 Running
+14:56:32 驗證：API 回 200，服務恢復
+14:59:02 發現節點重開機後名稱改變（FQDN -> 短名稱），舊節點物件殘留 NotReady
+14:59:23 刪除殘留節點物件，Terminating pod 清除

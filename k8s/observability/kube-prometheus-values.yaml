@@ -1,3 +1,8 @@
+# Monitoring runs on the control-plane node, which acts as a small "infra node" in this 2-node lab.
+# Reason (found before the node-failure drill): Prometheus and Grafana had landed on the only worker,
+# so losing that worker would also take down the monitoring that is supposed to report it.
+# The control plane is tainted NoSchedule for workloads (issue 10), so monitoring tolerates that taint
+# and is pinned there with a nodeSelector.
 grafana:
   adminPassword: change-me-lab
   additionalDataSources:
@@ -5,6 +10,12 @@ grafana:
       type: loki
       url: http://loki-gateway.monitoring.svc
       access: proxy
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
 
 prometheus:
   prometheusSpec:
@@ -12,6 +23,37 @@ prometheus:
     podMonitorSelectorNilUsesHelmValues: false
     serviceMonitorSelectorNilUsesHelmValues: false
     retention: 3d
+    nodeSelector:
+      node-role.kubernetes.io/control-plane: "true"
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+
+alertmanager:
+  alertmanagerSpec:
+    nodeSelector:
+      node-role.kubernetes.io/control-plane: "true"
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+
+prometheusOperator:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+
+kube-state-metrics:
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
 
 # k3s embeds these components; scraping them the default way just produces noisy alerts
 kubeEtcd: { enabled: false }
@@ -19,22 +61,6 @@ kubeControllerManager: { enabled: false }
 kubeScheduler: { enabled: false }
 kubeProxy: { enabled: false }
 
-additionalPrometheusRulesMap:
-  inference-slo:
-    groups:
-      - name: inference
-        rules:
-          - alert: VLLMHighP95Latency
-            expr: histogram_quantile(0.95, sum(rate(vllm:e2e_request_latency_seconds_bucket[5m])) by (le)) > 10
-            for: 5m
-            labels: { severity: warning }
-            annotations: { summary: "vLLM p95 latency > 10s for 5m" }
-          - alert: VLLMQueueBuildingUp
-            expr: vllm:num_requests_waiting > 5
-            for: 2m
-            labels: { severity: warning }
-            annotations: { summary: "vLLM request queue is building up" }
-          - alert: PodOOMKilled
-            expr: increase(kube_pod_container_status_restarts_total[5m]) > 0 and on (namespace, pod, container) kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
-            labels: { severity: critical }
-            annotations: { summary: "{{ $labels.namespace }}/{{ $labels.pod }} was OOMKilled" }
+# Alert rules and the latency SLO live in k8s/observability/alerts.yaml (PrometheusRule "lab-alerts").
+# The earlier inline rules here were removed: they duplicated PodOOMKilled and are superseded by the
+# burn-rate and queueing alerts.

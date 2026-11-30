@@ -1,8 +1,8 @@
 # ai-inference-sre-lab — Technical Documentation
 
-[繁體中文](TECHNICAL.zh-TW.md) · Last updated: 2026-11-29 · Author: Rhosyn Wei
+[繁體中文](TECHNICAL.zh-TW.md) · Last updated: 2026-11-30 · Author: Rhosyn Wei
 
-An LLM inference platform built from scratch on AMD EPYC machines in GCP: an Ansible-provisioned cluster, vLLM served through KServe, API keys managed in Vault, Prometheus/Grafana/Loki for observability, and load tests to find the capacity ceiling. Ten real issues came up during the build; each is documented with its root cause and fix.
+An LLM inference platform built from scratch on AMD EPYC machines in GCP: an Ansible-provisioned cluster, vLLM served through KServe, API keys managed in Vault, Prometheus/Grafana/Loki for observability, and load tests to find the capacity ceiling. On top of that: alert rules and an SLO, and two real failure drills (OOM and node failure) handled by runbook and written up as postmortems. Ten real issues came up during the build; each is documented with its root cause and fix.
 
 ## Contents
 
@@ -13,7 +13,8 @@ An LLM inference platform built from scratch on AMD EPYC machines in GCP: an Ans
 5. [Verification](#5-verification)
 6. [Load testing and capacity analysis](#6-load-testing-and-capacity-analysis)
 7. [Troubleshooting log](#7-troubleshooting-log)
-8. [Known limitations and roadmap](#8-known-limitations-and-roadmap)
+8. [SRE operations: alerting, SLO and failure drills](#8-sre-operations-alerting-slo-and-failure-drills)
+9. [Known limitations and roadmap](#9-known-limitations-and-roadmap)
 
 ---
 
@@ -40,11 +41,12 @@ I have 2+ years building and operating Red Hat OpenShift / Kubernetes for banks 
 | Observability | Prometheus, Grafana and Loki collect both node metrics and vLLM application metrics |
 | Capacity planning | Load tests from 1 to 32 concurrent requests locate the throughput ceiling and the latency knee |
 | Troubleshooting | 10 real issues, each with symptom, root cause, investigation and fix (section 7) |
+| Incident response | Alerts and an SLO error budget; OOM and node-failure drills handled by runbook, with postmortems (section 8) |
 
 ### Scope
 
-- Done: stages 1 to 5 (provisioning, serving, observability, load testing)
-- Not yet: CPU-pinning experiments, perf / AMD uProf profiling, failure drills, GPU node (section 8)
+- Done: stages 1 to 5 (provisioning, serving, observability, load testing) and the SRE layer (alerts and SLO, control-plane isolation, an infra node, OOM and node-failure drills)
+- Not yet: SLO burn-rate drill, CPU-pinning experiments, perf / AMD uProf profiling, GPU node (section 9)
 - This is a self-study lab, not production: Vault runs in dev mode and the cluster has a single control plane
 
 ---
@@ -74,6 +76,7 @@ flowchart LR
 
 - **Key path**: Ansible generates the API key in Vault, reads it back and writes a Kubernetes Secret; vLLM reads the key from the Secret. A brief Vault outage does not affect a running vLLM.
 - **Serving**: KServe in RawDeployment mode creates a plain Deployment and Service, with no Knative or Istio.
+- **Node roles**: `k3s-server` is the control plane and also the infra node (monitoring); it is tainted so workloads such as vLLM stay off it. `k3s-agent-1` is the worker and runs vLLM (see 8.2).
 - **Observability**: Prometheus scrapes vLLM's `/metrics` through a PodMonitor and node metrics from node-exporter; Promtail ships pod logs to Loki; Grafana queries both.
 - **Access**: Grafana, vLLM and Vault are reached only through `kubectl port-forward`; the firewall opens SSH (22) and the API server (6443) to the laptop's IP only.
 
@@ -381,7 +384,7 @@ The first build on real machines hit 10 issues. In 4 of them the first hypothesi
 | 7 | Reading Vault failed: `hvac` missing | Homebrew's Ansible environment could not install packages | Call the Vault HTTP API instead |
 | 8 | vLLM CrashLoopBackOff | `VLLM_CPU_OMP_THREADS_BIND="all"` is not a valid value | Use `auto` |
 | 9 | A request without a key returned 200 | Port 8080 on the laptop was taken; traffic hit another service | Use `127.0.0.1:18080` |
-| 10 | The inference pod landed on the control-plane node | k3s does not taint the server node by default | To do: add a taint |
+| 10 | The inference pod landed on the control-plane node | k3s does not taint the server node by default | ✅ Fixed: taint added, monitoring pinned to the infra node |
 
 ### Issue 1: the GCP project was never created
 
@@ -474,12 +477,12 @@ kubectl 45256  ... IPv6 TCP [::1]:8080        ← a stale port-forward from an e
 - **Fix**: kill the stale forward and use an explicit `127.0.0.1` with an unused port, 18080. Results were then correct: 401 without the key, `Qwen/Qwen2.5-0.5B-Instruct` with it.
 - **Lesson**: looking successful is not the same as being successful. The negative test, "no key must return 401", is what exposed the problem.
 
-### Issue 10: the inference pod landed on the control-plane node (to do)
+### Issue 10: the inference pod landed on the control-plane node (fixed)
 
 - **Found**: Grafana showed no vLLM on `k3s-agent-1`; `kubectl -n llm get pods -o wide` placed the new pod on `k3s-server` (the first pod was on the agent; the rebuild moved it).
 - **Risk**: under load vLLM used 4 cores on the same machine as the API server. In production, inference traffic would slow down the whole cluster's control plane.
 - **Root cause**: k3s does not taint the server node by default.
-- **Plan**: have Ansible add `node-role.kubernetes.io/control-plane=:NoSchedule` at cluster build so workloads land only on agents.
+- **Fix**: Ansible adds `node-role.kubernetes.io/control-plane=:NoSchedule` to the control plane at cluster build (selected by label, since k3s node names on GCP are FQDNs), and vLLM is restarted so it lands on the agent. Monitoring was later pinned to the control plane, making it the infra node (see 8.2).
 
 ### Smaller issues
 
@@ -487,25 +490,134 @@ kubectl 45256  ... IPv6 TCP [::1]:8080        ← a stale port-forward from an e
 - **Load-test script lacked `httpx`**: a project-local `.venv` avoids touching system Python.
 - **Wrong Grafana query mode**: pasting `rate(...)` into the Builder's Metric field treats it as a metric name; PromQL goes in Code mode.
 
+## 8. SRE operations: alerting, SLO and failure drills
+
+Once the platform ran, the next step was proving that when something breaks, it is seen, fixed and learned from: alert rules and an SLO, isolation changes in the architecture, then two deliberate failures handled by runbook and written up as postmortems.
+
+### 8.1 Alerts and SLO
+
+Rules live in `k8s/observability/alerts.yaml` (PrometheusRule `lab-alerts`).
+
+**SLO**: 95% of requests complete in under 5 s (30-day window, 5% error budget). From the load test, one replica holds p95 at 4.83 s up to 4 concurrent requests, which meets the target.
+
+| Alert | Condition | Severity |
+| --- | --- | --- |
+| `VLLMErrorBudgetFastBurn` | Error budget burning at 14.4× over both 1 h and 5 m windows | critical |
+| `VLLMErrorBudgetSlowBurn` | Burning at 6× over both 6 h and 30 m windows | warning |
+| `VLLMDown` | Prometheus cannot scrape vLLM for 2 minutes | critical |
+| `VLLMRequestsQueueing` | Requests queued for 2 minutes (the replica is saturated) | warning |
+| `PodOOMKilled` | Container OOM-killed and restarted within 10 minutes | critical |
+| `NodeNotReady` | Node NotReady for 1 minute | critical |
+| `PodPendingTooLong` | Pod Pending for 5 minutes (no node fits) | warning |
+
+The burn-rate alerts use the multi-window method from the Google SRE Workbook: the long window confirms the problem is serious, the short one confirms it is still happening, so alerts stop once the service has recovered. Every alert carries a runbook path.
+
+### 8.2 Architecture changes: isolation and an infra node
+
+| Change | How | Why |
+| --- | --- | --- |
+| Inference off the control plane (fixes issue 10) | `NoSchedule` taint on the control plane, selected by label (k3s node names on GCP are FQDNs) | vLLM saturates 4 cores and must not compete with the API server |
+| Monitoring pinned to the control plane (acting as infra node) | nodeSelector and toleration on Prometheus, Grafana, Alertmanager, kube-state-metrics and the operator | A pre-drill check found Prometheus and Grafana on the only worker: if it died, the monitoring meant to report it would die too |
+
+Upstream Kubernetes has no built-in infra-node role (that is an OpenShift convention); the same idea is implemented here with labels, taints and tolerations. With only two machines, the control plane doubles as the infra node; production should have dedicated infra nodes.
+
+![vLLM moved to the worker node](img/07-vllm-moved-to-agent.png)
+
+### 8.3 Drill 1: memory limit too small (OOM)
+
+A service with a 128Mi limit that actually needs 300MB was deployed.
+
+| Measure | Result |
+| --- | --- |
+| Detection | ~1 minute, `PodOOMKilled` fired |
+| Root cause | `Exit Code: 137`; 128Mi limit vs a 300M allocation |
+| Fix | Limit set to 384Mi: measured usage plus ~25% headroom |
+| Alert acknowledged → recovered | ~3 minutes |
+
+![OOMKilled and CrashLoopBackOff cycling](img/08-oom-crashloop.png)
+
+![PodOOMKilled firing](img/09-alert-oom-firing.png)
+
+![After the fix: Running, 0 restarts, 300Mi used](img/10-oom-fixed.png)
+
+**Learned**: there was only an "already OOM" alert, no early warning for memory near the limit; and the alert is keyed by pod name, so it resolves when the pod is replaced: a resolved alert is not proof the problem is solved. Full write-up: [postmortem](../chaos/postmortems/2026-11-30-oom-drill.en.md).
+
+### 8.4 Drill 2: the only worker node fails
+
+A Spot reclaim was simulated by stopping `k3s-agent-1`.
+
+| Measure | Result |
+| --- | --- |
+| Outage | ~16 minutes |
+| Detection | ~2 minutes, `NodeNotReady` and `VLLMDown` fired |
+| Outage breakdown | Waiting for eviction 5.5 min (default 300 s) + nowhere to schedule 7 min + model cold start 3 min |
+| Root cause | One worker, one replica; the only surviving node is the control plane, which refuses workloads |
+
+![NodeNotReady firing](img/13-alerts-node-down.png)
+
+The `FailedScheduling` message states the root cause directly:
+
+```text
+0/2 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: },
+1 node(s) had untolerated taint {node.kubernetes.io/unreachable: }
+```
+
+![PodPendingTooLong: vLLM and cert-manager stuck together](img/14b-alert-pending-too-long.png)
+
+**The drill surfaced 6 problems, 4 of them unexpected**:
+
+| # | Finding | Improvement |
+| --- | --- | --- |
+| 1 | One worker, one replica, no redundancy | At least 2 workers, 2 vLLM replicas, a PodDisruptionBudget |
+| 2 | **cert-manager also lived only on the worker** and got stuck Pending | Pin platform components to the infra node too |
+| 3 | **Eviction waits 300 s by default** | `tolerationSeconds: 30` on vLLM |
+| 4 | **Alert storm**: one root cause fired about 20 alerts | Alertmanager inhibition: while a node is down, suppress pod and target alerts from it |
+| 5 | **The node came back under a different name** (FQDN → short name); the old Node object stayed NotReady, so the alert could not resolve and pods stayed Terminating | Pin the name with `--node-name` in Ansible; the runbook now includes a stale-node step |
+| 6 | The external IP changed, breaking the Ansible inventory | Static IP or a dynamic inventory |
+
+![Alert storm](img/13b-alert-storm.png)
+
+![After the reboot, one machine shows up as two nodes](img/15a-stale-node.png)
+
+**Why the old node was not cleaned up automatically (finding 5)**
+
+- **Nothing deletes the old Node object**: managed Kubernetes such as GKE or EKS runs a cloud-controller-manager that asks the cloud provider whether the VM still exists and deletes the Node object if it does not. Self-hosted k3s has no such component, so Kubernetes only sees missed heartbeats. It cannot tell a temporary shutdown from a permanent loss, so it marks the node NotReady and keeps it.
+- **Pods stuck in Terminating are a deliberate safety design**: a pod is only removed once the kubelet on its node confirms the containers have stopped. The old node no longer exists, so nobody can confirm and the pod stays stuck. Kubernetes would rather wait than risk two copies of the same pod running at once. This matters most for StatefulSets: two copies of vault-0 writing at the same time would corrupt data.
+- **Handling**: once a person confirms the old machine is not coming back, `kubectl delete node` removes it and the pods bound to it are cleaned up. The root fix is pinning the node name with `--node-name` at install time.
+
+Full timeline and action items: [postmortem](../chaos/postmortems/2026-11-30-node-down-drill.en.md).
+
+### 8.5 What the drills taught
+
+- **Make sure monitoring will not die with what it monitors**: this drill produced alerts only because monitoring was checked and moved beforehand.
+- **Drills earn their keep by exposing dependencies nobody listed**: cert-manager, node naming and the alert storm were all outside the original expectations.
+- **Pick a fix that does not create a new problem**: removing the control-plane taint would restore service at once but reintroduce issue 10. Bringing the node back, per the runbook, does not.
+
 ---
 
-## 8. Known limitations and roadmap
+## 9. Known limitations and roadmap
 
 ### Known limitations
 
 - **CPU inference only**: a 0.5B model on 4 physical cores. The numbers compare configurations; they don't represent production performance.
-- **Single control plane**: if `k3s-server` goes down the cluster can't be managed (running services keep working).
+- **One control plane, one worker**: if `k3s-server` goes down the cluster can't be managed; if `k3s-agent-1` goes down inference is fully unavailable (about 16 minutes in the node-failure drill, see 8.4).
+- **The control plane doubles as the infra node**: to save cost; production should have dedicated infra nodes.
 - **Vault dev mode**: in-memory storage and a fixed root token; it only demonstrates the key flow.
 - **Cloud VMs may hide hardware counters**: check with `bench/perf/check-counters.sh` before relying on perf / uProf events.
 - **Spot VMs can be reclaimed at any time**: intentional, and material for failure drills.
 
 ### Roadmap
 
-- [ ] Taint the server node in Ansible (fixes issue 10)
+- [x] Taint the server node in Ansible (fixes issue 10)
+- [x] Alert rules and SLO burn-rate alerts
+- [x] Monitoring pinned to the infra node
+- [x] OOM drill and postmortem
+- [x] Node-failure drill and postmortem (the only worker stopped)
+- [ ] SLO burn-rate drill: push concurrency up and verify the error-budget alerts
+- [ ] Node-failure drill follow-ups: pin node names, `tolerationSeconds`, Alertmanager inhibition, platform components on the infra node
 - [ ] CPU pinning experiments: `auto` (physical cores only) vs `0-7` (with SMT) vs `0-3`, comparing throughput and latency
 - [ ] perf and AMD uProf profiling of hot functions under load
-- [ ] OOM drill: follow `chaos/runbooks/RUNBOOK-OOM.md` and write a postmortem
-- [ ] Node failure drills: stop the agent, stop the server, simulate Spot preemption, network partition, DNS failure
+- [ ] More drills: stop the server, network partition, DNS failure
 - [ ] Rolling upgrade and node decommission: `make upgrade`, `make decommission`
 - [ ] Phase 2 GPU node (G2 / NVIDIA L4): GPU operator, DCGM metrics, CPU vs GPU benchmark
 - [ ] Save Grafana dashboards as JSON in the repo and import them automatically after a rebuild

@@ -1,8 +1,8 @@
 # ai-inference-sre-lab 技術文件
 
-[English](TECHNICAL.en.md) · 最後更新：2026-11-29 · 作者：Rhosyn Wei
+[English](TECHNICAL.en.md) · 最後更新：2026-11-30 · 作者：Rhosyn Wei
 
-在 GCP 的 AMD EPYC 機器上，從零建置一套 LLM 推論平台：Ansible 自動化建叢集、KServe 部署 vLLM、Vault 管理金鑰、Prometheus/Grafana/Loki 監控，並用壓測找出容量上限。過程中實際遇到並解決 10 個問題。
+在 GCP 的 AMD EPYC 機器上，從零建置一套 LLM 推論平台：Ansible 自動化建叢集、KServe 部署 vLLM、Vault 管理金鑰、Prometheus/Grafana/Loki 監控，並用壓測找出容量上限。接著加上告警與 SLO，並實際執行兩次故障演練（OOM、節點故障），照 runbook 處理並撰寫 postmortem。建置過程中實際遇到並解決 10 個問題。
 
 ## 目錄
 
@@ -13,7 +13,8 @@
 5. [驗證結果](#5-驗證結果)
 6. [壓測與容量分析](#6-壓測與容量分析)
 7. [踩坑紀錄](#7-踩坑紀錄)
-8. [已知限制與後續規劃](#8-已知限制與後續規劃)
+8. [SRE 維運：告警、SLO 與故障演練](#8-sre-維運告警slo-與故障演練)
+9. [已知限制與後續規劃](#9-已知限制與後續規劃)
 
 ---
 
@@ -40,11 +41,12 @@
 | 可觀測性 | Prometheus、Grafana、Loki 同時收集節點指標與 vLLM 應用程式指標 |
 | 容量規劃 | 壓測併發數 1 到 32，找出吞吐量上限與延遲開始惡化的膝點 |
 | 排錯能力 | 建置過程遇到 10 個真實問題，完整記錄症狀、根因、排查與解法（第 7 節） |
+| 事故處理 | 告警與 SLO 錯誤預算；實際執行 OOM 與節點故障演練，照 runbook 處理並撰寫 postmortem（第 8 節） |
 
 ### 範圍
 
-- 完成：第 1 到 5 關（佈建、推論服務、監控、壓測）
-- 尚未完成：CPU 綁定實驗、perf / AMD uProf 分析、故障演練、GPU 節點（見第 8 節）
+- 完成：第 1 到 5 關（佈建、推論服務、監控、壓測），以及 SRE 維運層（告警與 SLO、control plane 隔離、infra 節點、OOM 與節點故障演練）
+- 尚未完成：SLO 燒耗率演練、CPU 綁定實驗、perf / AMD uProf 分析、GPU 節點（見第 9 節）
 - 這是自學 lab，不是正式環境：Vault 使用 dev 模式、叢集只有一個 control plane
 
 ---
@@ -57,6 +59,7 @@
 
 - **金鑰路徑**：Ansible 在 Vault 產生 API key，再讀回來建成 K8s Secret；vLLM 從 Secret 讀 key。Vault 短暫停機不影響正在運作的 vLLM。
 - **推論**：KServe 以 RawDeployment 模式建立一般的 Deployment 與 Service，不需要 Knative 與 Istio。
+- **節點分工**：`k3s-server` 是 control plane，並兼任 infra 節點（放監控）；它加了 taint，不接受 vLLM 這類業務負載。`k3s-agent-1` 是 worker，跑 vLLM（見 8.2）。
 - **可觀測性**：Prometheus 透過 PodMonitor 抓 vLLM 的 `/metrics`，另外抓 node-exporter 的節點指標；Promtail 把 pod log 送進 Loki；Grafana 同時查兩邊。
 - **存取**：Grafana、vLLM、Vault 都只用 `kubectl port-forward` 從本機連入；防火牆只開 SSH（22）與 API server（6443）給本機 IP。
 
@@ -366,7 +369,7 @@ Socket(s):           1
 | 7 | 讀 Vault 失敗：缺 `hvac` | Homebrew 的 Ansible 環境裝不了套件 | 改用 Vault HTTP API，拿掉依賴 |
 | 8 | vLLM CrashLoopBackOff | `VLLM_CPU_OMP_THREADS_BIND="all"` 不是合法值 | 改成 `auto` |
 | 9 | 沒帶 key 居然回 200 | 本機 8080 被別的服務佔用，打錯對象 | 改用 `127.0.0.1:18080` |
-| 10 | 推論服務跑到 control plane 節點 | k3s 預設不阻止一般 pod 排到 server | 待修：加 taint |
+| 10 | 推論服務跑到 control plane 節點 | k3s 預設不阻止一般 pod 排到 server | ✅ 已修正：加 taint，並將監控固定到 infra 節點 |
 
 ### 坑 1：GCP 專案其實沒建起來
 
@@ -459,12 +462,12 @@ kubectl 45256  ... IPv6 TCP [::1]:8080        ← 舊的 kind lab port-forward
 - **解法**：關掉舊的 port-forward，改用明確的 `127.0.0.1` 與沒人用的 18080。之後結果正確：不帶 key 回 401，帶 key 回 `Qwen/Qwen2.5-0.5B-Instruct`。
 - **學到**：「看起來成功」不等於成功。驗證要同時檢查應該失敗的情況，這次就是因為「沒帶 key 應該回 401」這個負向測試才抓出問題。
 
-### 坑 10：推論服務跑到 control plane 節點（待修）
+### 坑 10：推論服務跑到 control plane 節點（已修正）
 
 - **發現**：Grafana 選 `k3s-agent-1` 看不到 vLLM。`kubectl -n llm get pods -o wide` 顯示新的 pod 排在 `k3s-server` 上（第一個 pod 在 agent，重建後排到 server）。
 - **風險**：壓測時 vLLM 吃掉 4 核，與 API server 同台機器。正式環境中推論流量會拖慢整個叢集的管理面。
 - **根因**：k3s 預設不對 server 節點加 taint。
-- **計畫**：在 Ansible 建叢集時加上 `node-role.kubernetes.io/control-plane=:NoSchedule`，讓工作負載只排到 agent。
+- **修正**：Ansible 建叢集時對 control plane 加上 `node-role.kubernetes.io/control-plane=:NoSchedule`（以 label 選取節點，因為 GCP 上 k3s 的節點名稱是 FQDN），再重啟 vLLM，讓它排到 agent。後續又把監控固定到 control plane，讓它兼任 infra 節點（見 8.2）。
 
 ### 其他小坑
 
@@ -472,25 +475,134 @@ kubectl 45256  ... IPv6 TCP [::1]:8080        ← 舊的 kind lab port-forward
 - **壓測腳本缺 `httpx`**：建立專案專用的 `.venv`，避開系統 Python。
 - **Grafana 查詢寫錯模式**：把 `rate(...)` 貼進 Builder 模式的 Metric 欄位，被當成指標名稱；要切到 Code 模式才能寫 PromQL。
 
+## 8. SRE 維運：告警、SLO 與故障演練
+
+平台能跑之後，下一步是證明它出事時「看得到、修得好、學得到」：寫告警與 SLO、調整架構隔離，再刻意製造兩次故障，照 runbook 處理並寫 postmortem。
+
+### 8.1 告警與 SLO
+
+規則定義在 `k8s/observability/alerts.yaml`（PrometheusRule `lab-alerts`）。
+
+**SLO**：95% 的請求在 5 秒內完成（30 天視窗，錯誤預算 5%）。依壓測結果，單一副本在併發 4 以內 p95 為 4.83 秒，符合這個目標。
+
+| 告警 | 條件 | 嚴重度 |
+| --- | --- | --- |
+| `VLLMErrorBudgetFastBurn` | 1 小時與 5 分鐘視窗同時以 14.4 倍速度消耗錯誤預算 | critical |
+| `VLLMErrorBudgetSlowBurn` | 6 小時與 30 分鐘視窗同時以 6 倍速度消耗 | warning |
+| `VLLMDown` | Prometheus 抓不到 vLLM 超過 2 分鐘 | critical |
+| `VLLMRequestsQueueing` | 有請求排隊超過 2 分鐘（單一副本已飽和） | warning |
+| `PodOOMKilled` | 容器因 OOM 被終止且 10 分鐘內有重啟 | critical |
+| `NodeNotReady` | 節點 NotReady 超過 1 分鐘 | critical |
+| `PodPendingTooLong` | pod Pending 超過 5 分鐘（沒有節點放得下） | warning |
+
+燒耗率告警採用 Google SRE Workbook 的多視窗做法：長視窗確認問題夠嚴重，短視窗確認問題仍在發生，避免已經恢復還持續告警。每條告警都附 runbook 路徑。
+
+### 8.2 架構調整：隔離與 infra 節點
+
+| 調整 | 做法 | 理由 |
+| --- | --- | --- |
+| 推論服務離開 control plane（修正坑 10） | control plane 加 `NoSchedule` taint，以 label 選取節點（GCP 上 k3s 的節點名稱是 FQDN） | vLLM 會吃滿 4 核，不能和 API server 搶資源 |
+| 監控固定到 control plane（兼任 infra 節點） | Prometheus、Grafana、Alertmanager、kube-state-metrics、operator 加上 nodeSelector 與 toleration | 演練前檢查發現 Prometheus 與 Grafana 跑在唯一的 worker 上：worker 掛掉時，負責告警的監控會一起消失 |
+
+原生 Kubernetes 沒有內建的 infra node 角色（那是 OpenShift 的規範），這裡以 label、taint 與 toleration 實作同樣的概念。lab 只有兩台機器，所以由 control plane 兼任；正式環境應獨立出 infra 節點。
+
+![vLLM 搬到 worker 節點](img/07-vllm-moved-to-agent.png)
+
+### 8.3 演練一：記憶體 limit 過小（OOM）
+
+部署一個 limit 128Mi、實際需要 300MB 的服務。
+
+| 指標 | 結果 |
+| --- | --- |
+| 偵測 | 約 1 分鐘，`PodOOMKilled` 觸發 |
+| 根因確認 | `Exit Code: 137`、limit 128Mi 對上程式需求 300M |
+| 修復 | limit 依實測用量加約 25% 緩衝，調為 384Mi |
+| 從確認告警到恢復 | 約 3 分鐘 |
+
+![OOMKilled 與 CrashLoopBackOff 反覆](img/08-oom-crashloop.png)
+
+![PodOOMKilled 告警觸發](img/09-alert-oom-firing.png)
+
+![修復後：Running、0 次重啟、用量 300Mi](img/10-oom-fixed.png)
+
+**學到**：只有「已經 OOM」的告警，沒有「記憶體接近 limit」的預警；告警綁 pod 名稱，pod 被換掉告警就自動解除，所以「告警解除」不等於「問題解決」。完整內容見 [postmortem](../chaos/postmortems/2026-11-30-oom-drill.zh-TW.md)。
+
+### 8.4 演練二：唯一的 worker 節點故障
+
+模擬 Spot 機器被回收，關閉 `k3s-agent-1`。
+
+| 指標 | 結果 |
+| --- | --- |
+| 服務中斷 | 約 16 分鐘 |
+| 偵測 | 約 2 分鐘，`NodeNotReady` 與 `VLLMDown` 觸發 |
+| 中斷組成 | 等待驅逐 5.5 分鐘（預設 300 秒）+ 無處可排 7 分鐘 + 模型冷啟動 3 分鐘 |
+| 根因 | 只有一個 worker、一個副本；唯一存活的節點是禁止業務負載的 control plane |
+
+![NodeNotReady 觸發](img/13-alerts-node-down.png)
+
+`FailedScheduling` 的訊息直接說明了根因：
+
+```text
+0/2 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: },
+1 node(s) had untolerated taint {node.kubernetes.io/unreachable: }
+```
+
+![PodPendingTooLong：vLLM 與 cert-manager 同時卡住](img/14b-alert-pending-too-long.png)
+
+**演練挖出 6 個問題，其中 4 個事前沒有預料到**：
+
+| # | 發現 | 改進 |
+| --- | --- | --- |
+| 1 | 單一 worker、單一副本，沒有備援 | 至少 2 個 worker、vLLM 2 個副本、PodDisruptionBudget |
+| 2 | **cert-manager 也只在 worker 上**，一起卡在 Pending | 平台元件一併固定到 infra 節點 |
+| 3 | **預設等 300 秒才驅逐** | vLLM 設 `tolerationSeconds: 30` |
+| 4 | **告警風暴**：一個根因觸發約 20 個告警 | Alertmanager inhibition：節點掛掉時抑制同節點的 pod 與 target 告警 |
+| 5 | **節點重開機後名稱改變**（FQDN → 短名稱），舊節點物件殘留 NotReady，告警無法解除、pod 卡在 Terminating | Ansible 以 `--node-name` 固定名稱；runbook 已加入清除殘留節點的步驟 |
+| 6 | 對外 IP 改變，Ansible inventory 失效 | 固定 IP 或動態 inventory |
+
+![告警風暴](img/13b-alert-storm.png)
+
+![重開機後同一台機器變成兩個節點](img/15a-stale-node.png)
+
+**為什麼舊節點不會自動清掉（第 5 項）**
+
+- **沒人刪舊節點物件**：GKE、EKS 等託管 K8s 有 cloud-controller-manager，會向雲端確認 VM 是否還在，不在就自動刪除 Node 物件。自架 k3s 沒有這個元件，K8s 只知道節點沒有回報心跳，分不出是暫時關機還是永久消失，所以只標 NotReady、不刪除。
+- **pod 卡在 Terminating 是刻意的安全設計**：pod 要等節點上的 kubelet 確認容器已停止才會真正刪除。舊節點已不存在，沒有人能確認，pod 就一直卡著。K8s 寧可卡住，也不冒險讓同一個 pod 同時跑兩份；這對 StatefulSet 尤其重要，例如 vault-0 若兩份同時寫入，資料會損毀。
+- **處理方式**：人工確認舊機器不會回來後 `kubectl delete node`，綁在上面的 pod 隨即清除；根本解法是安裝時以 `--node-name` 固定節點名稱。
+
+完整時間軸與後續行動見 [postmortem](../chaos/postmortems/2026-11-30-node-down-drill.zh-TW.md)。
+
+### 8.5 從演練學到的
+
+- **先確認監控本身不會跟著掛**：這次演練之所以有告警，是因為事前檢查並搬移了監控。
+- **演練的價值在於挖出沒想到的依賴**：cert-manager、節點名稱、告警風暴都不在原本的預期裡。
+- **修復要選對方法**：拿掉 control plane 的 taint 能讓服務立刻恢復，但會重新引入坑 10。照 runbook 把節點開回來，才是不製造新問題的做法。
+
 ---
 
-## 8. 已知限制與後續規劃
+## 9. 已知限制與後續規劃
 
 ### 已知限制
 
 - **只有 CPU 推論**：0.5B 的小模型跑在 4 實體核心上，數字只用來比較設定差異，不代表正式環境的效能。
-- **單一 control plane**：`k3s-server` 掉了就無法管理叢集（已部署的服務仍可運作）。
+- **單一 control plane、單一 worker**：`k3s-server` 掉了就無法管理叢集；`k3s-agent-1` 掉了推論服務就完全中斷（節點故障演練實測約 16 分鐘，見 8.4）。
+- **control plane 兼任 infra 節點**：為了節省成本，正式環境應獨立出 infra 節點。
 - **Vault dev 模式**：資料存在記憶體、root token 固定，只用來展示金鑰流程。
 - **雲端 VM 的硬體計數器可能不完整**：perf / uProf 的分析範圍要先用 `bench/perf/check-counters.sh` 確認。
 - **Spot 機器隨時可能被收回**：這是刻意的，也是故障演練的素材。
 
 ### 後續規劃
 
-- [ ] 在 Ansible 對 server 節點加 taint，修正坑 10
+- [x] 在 Ansible 對 server 節點加 taint，修正坑 10
+- [x] 告警與 SLO 燒耗率規則
+- [x] 監控固定到 infra 節點
+- [x] OOM 故障演練與 postmortem
+- [x] 節點故障演練與 postmortem（關掉唯一的 worker）
+- [ ] SLO 燒耗率演練：拉高併發，驗證錯誤預算告警
+- [ ] 節點故障演練的後續行動：固定節點名稱、`tolerationSeconds`、Alertmanager inhibition、平台元件移到 infra 節點
 - [ ] CPU 綁定實驗：`auto`（只用實體核心）vs `0-7`（含超執行緒）vs `0-3`，比較吞吐量與延遲
 - [ ] perf 與 AMD uProf 分析壓測期間的熱點函式
-- [ ] OOM 故障演練：照 `chaos/runbooks/RUNBOOK-OOM.md` 處理並寫事後檢討
-- [ ] 節點故障演練：關掉 agent、關掉 server、模擬 Spot 收回、網路分區、DNS 故障
+- [ ] 其他故障演練：關掉 server、網路分區、DNS 故障
 - [ ] Rolling upgrade 與節點下線：`make upgrade`、`make decommission`
 - [ ] 第二階段 GPU 節點（G2 / NVIDIA L4）：GPU operator、DCGM 指標、CPU 對 GPU 壓測比較
 - [ ] Grafana 儀表板存成 JSON 放進 repo，重建叢集後自動匯入

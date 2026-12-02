@@ -18,6 +18,7 @@
         curl -sfL https://get.k3s.io |
         INSTALL_K3S_VERSION={{ k3s_version }}
         sh -s - server --tls-san {{ k3s_server_public_ip }} --node-ip {{ private_ip }}
+        --node-name {{ inventory_hostname }}
         --disable traefik --write-kubeconfig-mode 644
 
     - name: Wait for API
@@ -46,6 +47,7 @@
         K3S_URL=https://{{ k3s_server_ip }}:6443
         K3S_TOKEN={{ hostvars[groups['server'][0]].k3s_token }}
         sh -s - agent --node-ip {{ private_ip }}
+        --node-name {{ inventory_hostname }}
 
     - name: Wait for node Ready with new version
       ansible.builtin.shell: >

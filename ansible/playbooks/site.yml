@@ -1,4 +1,10 @@
 # Build the cluster: common prep → k3s server → join agents
+#
+# --node-name {{ inventory_hostname }}: the Kubernetes node name is the inventory name (k3s-server,
+# k3s-agent-1), not the VM hostname. Without it, a rebuilt VM with a new hostname (AWS: ip-10-0-1-23)
+# joins as a NEW node and the old one stays NotReady forever (see the node-down postmortem).
+# Note: `creates:` skips nodes that already have k3s; on those, re-run the installer by hand
+# (or `make upgrade`) to apply a changed flag.
 - name: Common node prep
   hosts: k3s
   become: true
@@ -32,6 +38,7 @@
         sh -s - server
         --tls-san {{ k3s_server_public_ip }}
         --node-ip {{ private_ip }}
+        --node-name {{ inventory_hostname }}
         --disable traefik
         --write-kubeconfig-mode 644
       args:
@@ -57,6 +64,7 @@
         K3S_URL=https://{{ k3s_server_ip }}:6443
         K3S_TOKEN={{ hostvars[groups['server'][0]].k3s_token }}
         sh -s - agent --node-ip {{ private_ip }}
+        --node-name {{ inventory_hostname }}
       args:
         creates: /usr/local/bin/k3s-agent-uninstall.sh
 

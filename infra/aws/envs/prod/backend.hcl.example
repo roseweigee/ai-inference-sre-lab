@@ -1,0 +1,3 @@
+# cp backend.hcl.example backend.hcl ; bucket = output "state_bucket" of infra/aws/bootstrap
+bucket = "ai-inference-sre-lab-tfstate-123456789012"
+region = "ap-northeast-1"

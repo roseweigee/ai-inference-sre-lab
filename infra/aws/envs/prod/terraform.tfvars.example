@@ -1,0 +1,6 @@
+# cp terraform.tfvars.example terraform.tfvars  (terraform.tfvars is .gitignore'd)
+admin_cidrs        = ["203.0.113.10/32"]
+ssh_public_key     = "ssh-ed25519 AAAA... you@laptop"
+alert_emails       = ["you@example.com"]
+monthly_budget_usd = 400
+client_cidrs       = ["198.51.100.0/24"]

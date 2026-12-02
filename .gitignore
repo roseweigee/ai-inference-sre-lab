@@ -6,3 +6,8 @@ bench/perf/out/
 .venv/
 __pycache__/
 chaos/infra/.tls/
+infra/aws/**/.terraform/
+infra/aws/**/*.tfstate*
+infra/aws/**/terraform.tfvars
+infra/aws/**/backend.hcl
+infra/aws/**/tfplan

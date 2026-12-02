@@ -1,0 +1,64 @@
+# NGINX reverse proxy pair in front of vLLM (AWS: behind the NLB, see infra/aws/modules/nginx-ha).
+# TLS: a self-signed certificate per lab run (the NLB passes TLS through untouched). With a real domain,
+# replace it with Let's Encrypt (certbot) or put an ACM certificate on a TLS listener instead.
+- name: NGINX ingress tier
+  hosts: nginx
+  become: true
+  vars:
+    nginx_rate_limit: 10r/s
+    tls_dir: /etc/nginx/tls
+  tasks:
+    - name: Install nginx and openssl
+      ansible.builtin.apt:
+        name: [nginx, openssl]
+        update_cache: true
+
+    - name: TLS directory
+      ansible.builtin.file:
+        path: "{{ tls_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Self-signed certificate (only if missing; valid 30 days)
+      ansible.builtin.command: >
+        openssl req -x509 -newkey rsa:2048 -nodes -days 30
+        -keyout {{ tls_dir }}/tls.key -out {{ tls_dir }}/tls.crt
+        -subj "/CN=vllm-lab" -addext "subjectAltName=DNS:vllm-lab"
+      args:
+        creates: "{{ tls_dir }}/tls.crt"
+
+    - name: Site config
+      ansible.builtin.template:
+        src: ../templates/nginx-vllm.conf.j2
+        dest: /etc/nginx/sites-available/vllm.conf
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Enable site, disable the default one
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/vllm.conf
+        dest: /etc/nginx/sites-enabled/vllm.conf
+        state: link
+      notify: Reload nginx
+
+    - name: Remove default site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload nginx
+
+    - name: Validate config before any reload
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Running and enabled
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded

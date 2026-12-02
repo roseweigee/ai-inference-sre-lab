@@ -1,0 +1,17 @@
+# Exposes vLLM on every node at :30080 so the NGINX tier (outside the cluster) can reach it.
+# The security group only allows NodePorts from the NGINX security group (infra/aws/modules/k3s-cluster).
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-cpu-nodeport
+  namespace: llm
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local   # keep the client IP, and only nodes running vLLM answer (others fail health checks)
+  selector:
+    serving.kserve.io/inferenceservice: vllm-cpu
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      nodePort: 30080

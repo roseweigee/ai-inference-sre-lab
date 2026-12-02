@@ -1,0 +1,76 @@
+name: terraform
+
+# Every PR that touches infra/aws: format, validate, security scan, and (when AWS is connected) plan.
+# plan uses GitHub OIDC → the read-only role created by infra/aws/bootstrap. No AWS keys are stored here.
+
+on:
+  pull_request:
+    paths: ["infra/aws/**", ".github/workflows/terraform.yml"]
+  push:
+    branches: [main]
+    paths: ["infra/aws/**", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write        # OIDC token for AWS
+
+env:
+  TF_VERSION: "1.13.4"
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "${{ env.TF_VERSION }}" }
+      - name: fmt
+        run: terraform -chdir=infra/aws fmt -recursive -check -diff
+      - name: validate every root module (no backend, no credentials needed)
+        run: |
+          for dir in infra/aws/bootstrap infra/aws/envs/dev infra/aws/envs/prod; do
+            echo "::group::$dir"
+            terraform -chdir=$dir init -backend=false -input=false
+            terraform -chdir=$dir validate
+            echo "::endgroup::"
+          done
+      - name: Trivy misconfiguration scan (same scanner as the app repo's DevSecOps pipeline)
+        run: |
+          docker run --rm -v "$PWD:/src" aquasec/trivy:latest config --severity HIGH,CRITICAL \
+            --exit-code 0 /src/infra/aws | tee trivy-terraform.txt
+
+  plan:
+    needs: static
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: { env: [dev, prod] }
+    env:
+      ROLE: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip when AWS is not connected yet
+        if: env.ROLE == ''
+        run: echo "AWS_PLAN_ROLE_ARN secret not set; skipping plan." >> "$GITHUB_STEP_SUMMARY"
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: env.ROLE != ''
+        with:
+          role-to-assume: ${{ env.ROLE }}
+          aws-region: ap-northeast-1
+      - uses: hashicorp/setup-terraform@v3
+        if: env.ROLE != ''
+        with: { terraform_version: "${{ env.TF_VERSION }}", terraform_wrapper: false }
+      - name: plan
+        if: env.ROLE != ''
+        working-directory: infra/aws/envs/${{ matrix.env }}
+        env:
+          TF_VAR_admin_cidrs: '["192.0.2.1/32"]'          # placeholders: plan shape only
+          TF_VAR_client_cidrs: '["192.0.2.0/24"]'
+          TF_VAR_ssh_public_key: ${{ secrets.LAB_SSH_PUBLIC_KEY }}
+          TF_VAR_alert_emails: '["${{ secrets.ALERT_EMAIL }}"]'
+        run: |
+          terraform init -input=false -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" -backend-config="region=ap-northeast-1"
+          terraform plan -input=false -no-color -lock-timeout=2m -out=tfplan | tee plan.txt
+          { echo "### plan: ${{ matrix.env }}"; echo '```'; tail -n 40 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

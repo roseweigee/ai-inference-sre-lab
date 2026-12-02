@@ -82,3 +82,30 @@ drill-dns-debug:
 
 drill-clock-status:
 	./chaos/infra/clock-drill.sh status
+
+# ---------- AWS (Terraform) ----------
+.PHONY: aws-plan aws-apply aws-destroy inventory-aws nginx vllm-nodeport drill-nginx-probe
+TF_ENV ?= dev
+TF := terraform -chdir=infra/aws/envs/$(TF_ENV)
+
+aws-plan:
+	$(TF) init -backend-config=backend.hcl -input=false
+	$(TF) plan -out=tfplan
+
+aws-apply:
+	$(TF) apply tfplan
+
+aws-destroy:
+	$(TF) destroy
+
+inventory-aws:
+	./infra/aws/render-inventory.sh $(TF_ENV)
+
+nginx:
+	$(ANSIBLE) ansible/playbooks/nginx.yml
+
+vllm-nodeport:
+	kubectl apply -f k8s/kserve/vllm-nodeport.yaml
+
+drill-nginx-probe:
+	./chaos/infra/nginx-failover.sh probe

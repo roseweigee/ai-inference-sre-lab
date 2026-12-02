@@ -1,0 +1,53 @@
+# Managed by Ansible (ansible/playbooks/nginx.yml). NLB → this NGINX → k3s NodePort 30080 → vLLM.
+
+# 10 requests/s per client IP, bursts of 20: protects a CPU-bound model server from one noisy caller.
+limit_req_zone $binary_remote_addr zone=per_ip:10m rate={{ nginx_rate_limit }};
+limit_req_status 429;
+
+upstream vllm {
+{% for host in groups['agents'] %}
+    server {{ hostvars[host].private_ip }}:30080 max_fails=3 fail_timeout=10s;
+{% endfor %}
+    keepalive 16;
+}
+
+log_format timed '$remote_addr [$time_local] "$request" $status $body_bytes_sent '
+                 'rt=$request_time urt=$upstream_response_time ua="$upstream_addr"';
+
+# Port 80: NLB health check + redirect everything else to HTTPS
+server {
+    listen 80 default_server;
+    location = /healthz {
+        access_log off;
+        return 200 "ok\n";
+    }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl http2 default_server;   # Ubuntu 24.04 ships nginx 1.24: `http2 on;` needs 1.25.1+
+    ssl_certificate     /etc/nginx/tls/tls.crt;
+    ssl_certificate_key /etc/nginx/tls/tls.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+
+    access_log /var/log/nginx/vllm_access.log timed;
+    client_max_body_size 1m;
+
+    location /v1/ {
+        limit_req zone=per_ip burst=20 nodelay;
+        proxy_pass http://vllm;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 300s;               # long generations
+        proxy_buffering off;                   # stream tokens as they are produced
+        proxy_next_upstream error timeout http_502 http_503;
+        proxy_next_upstream_tries 2;
+    }
+
+    location / { return 404; }
+}

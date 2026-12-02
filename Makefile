@@ -109,3 +109,12 @@ vllm-nodeport:
 
 drill-nginx-probe:
 	./chaos/infra/nginx-failover.sh probe
+
+# ---------- CPU Manager (exclusive cores) ----------
+.PHONY: cpu-manager experiments-cpumanager
+POLICY ?= static
+cpu-manager:
+	$(ANSIBLE) ansible/playbooks/cpu-manager.yml -e cpu_manager_policy=$(POLICY)
+
+experiments-cpumanager:
+	./bench/experiments-cpumanager.sh

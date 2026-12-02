@@ -1,0 +1,23 @@
+# A CPU-hungry neighbour on the inference node: Burstable (small request, no limit), so it can take any
+# core that is not exclusively owned. Used by bench/experiments-cpumanager.sh.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: noisy-neighbor
+  namespace: llm
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: noisy-neighbor } }
+  template:
+    metadata:
+      labels: { app: noisy-neighbor }
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: k3s-agent-1      # same node as vLLM (node name = inventory name)
+      containers:
+        - name: stress
+          image: alpine:3.20
+          command: ["sh", "-c", "apk add --no-cache stress-ng >/dev/null && exec stress-ng --cpu 6 --cpu-method matrixprod --metrics-brief"]
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }

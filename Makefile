@@ -70,3 +70,15 @@ drill-gpu-pending:
 decommission:
 	@test -n "$(NODE)" || (echo "usage: make decommission NODE=<inventory_hostname>"; exit 1)
 	$(ANSIBLE) ansible/playbooks/decommission.yml -e target_node=$(NODE)
+
+# ---------- Infrastructure fault drills (TLS / DNS / clock skew) ----------
+.PHONY: drill-tls-setup drill-dns-debug drill-clock-status
+drill-tls-setup:
+	./chaos/infra/tls-drill.sh setup
+
+drill-dns-debug:
+	./chaos/infra/dns-drill.sh debug-pod
+	./chaos/infra/dns-drill.sh check
+
+drill-clock-status:
+	./chaos/infra/clock-drill.sh status

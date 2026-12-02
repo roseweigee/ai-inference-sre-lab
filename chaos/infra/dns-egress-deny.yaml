@@ -1,0 +1,17 @@
+# DNS drill, scenario "netpol": a well-meant egress lockdown for the llm namespace
+# that allows HTTPS but forgets DNS (UDP/TCP 53). k3s enforces NetworkPolicy out of the box.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: drill-egress-https-only
+  namespace: llm
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { protocol: TCP, port: 443 }
+        - { protocol: TCP, port: 8200 }   # Vault
+    # MISSING on purpose:
+    # - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } } }]
+    #   ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]

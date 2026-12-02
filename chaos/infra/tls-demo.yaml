@@ -1,0 +1,95 @@
+# TLS drill target: an HTTPS server and a client that calls it every 5 s.
+# Certificates come from Secrets created by chaos/infra/tls-drill.sh (not committed).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: drill
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tls-demo-nginx
+  namespace: drill
+data:
+  default.conf: |
+    server {
+      listen 8443 ssl;
+      server_name tls-demo.drill.svc.cluster.local;
+      ssl_certificate     /tls/tls.crt;
+      ssl_certificate_key /tls/tls.key;
+      location / { return 200 "ok\n"; }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tls-demo
+  namespace: drill
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: tls-demo } }
+  template:
+    metadata:
+      labels: { app: tls-demo }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 101 }
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          ports: [{ containerPort: 8443 }]
+          securityContext: { allowPrivilegeEscalation: false }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/conf.d }
+            - { name: tls, mountPath: /tls, readOnly: true }
+      volumes:
+        - { name: conf, configMap: { name: tls-demo-nginx } }
+        - { name: tls, secret: { secretName: tls-demo-cert } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tls-demo
+  namespace: drill
+spec:
+  selector: { app: tls-demo }
+  ports: [{ port: 443, targetPort: 8443 }]
+---
+# The "user": logs OK / FAIL with curl's TLS error every 5 s.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tls-client
+  namespace: drill
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: tls-client } }
+  template:
+    metadata:
+      labels: { app: tls-client }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 100 }
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          command: ["sh", "-c"]
+          args:
+            - |
+              while true; do
+                if out=$(curl -sS --max-time 3 --cacert /ca/ca.crt https://tls-demo.drill.svc.cluster.local/ 2>&1); then
+                  echo "$(date -u +%H:%M:%S) OK"
+                else
+                  echo "$(date -u +%H:%M:%S) FAIL $out"
+                fi
+                sleep 5
+              done
+          securityContext: { allowPrivilegeEscalation: false }
+          resources:
+            requests: { cpu: 5m, memory: 8Mi }
+            limits: { memory: 32Mi }
+          volumeMounts:
+            - { name: ca, mountPath: /ca, readOnly: true }
+      volumes:
+        - { name: ca, secret: { secretName: tls-demo-ca } }

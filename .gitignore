@@ -5,3 +5,4 @@ bench/perf/out/
 *.retry
 .venv/
 __pycache__/
+chaos/infra/.tls/

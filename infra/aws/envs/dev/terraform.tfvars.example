@@ -3,3 +3,11 @@ admin_cidrs        = ["203.0.113.10/32"]
 ssh_public_key     = "ssh-ed25519 AAAA... you@laptop"
 alert_emails       = ["you@example.com"]
 monthly_budget_usd = 50
+
+# New accounts: AWS must enable load balancers first (Support case). Until then:
+# create_load_balancer = false
+# A day after the first apply (tags must have been billed once):
+# activate_cost_allocation_tags = true
+# Subscribe budget-anomaly e-mails to the account's default monitor:
+#   aws ce get-anomaly-monitors --query 'AnomalyMonitors[].MonitorArn' --output text
+# anomaly_monitor_arn = "arn:aws:ce::123456789012:anomalymonitor/..."

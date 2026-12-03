@@ -5,11 +5,12 @@
 # All resources are tagged by the provider's default_tags (Project, Environment, Owner, CostCenter).
 
 resource "aws_ce_cost_allocation_tag" "tags" {
-  # account-wide setting: only the environment with owns_account_settings = true owns it
-  for_each = var.owns_account_settings ? toset(var.cost_allocation_tags) : toset([])
+  # Account-wide setting. AWS only knows a tag key after a resource carrying it has been billed
+  # (up to 24 h after the first apply), so activating earlier fails with "Tag keys not found".
+  # First apply: false. A day later: activate_cost_allocation_tags = true and apply again.
+  for_each = var.activate_cost_allocation_tags ? toset(var.cost_allocation_tags) : toset([])
   tag_key  = each.value
   status   = "Active"
-  # Note: a tag only appears here after a tagged resource has been billed at least once (up to 24 h).
 }
 
 resource "aws_budgets_budget" "monthly" {
@@ -45,18 +46,21 @@ resource "aws_budgets_budget" "monthly" {
   }
 }
 
+# An account may have only one DIMENSIONAL/SERVICE monitor, and new accounts get one from AWS
+# automatically. So by default we attach our e-mail subscription to that existing monitor
+# (anomaly_monitor_arn) instead of creating a second one.
 resource "aws_ce_anomaly_monitor" "services" {
-  count             = var.owns_account_settings ? 1 : 0
+  count             = var.create_anomaly_monitor ? 1 : 0
   name              = "${var.name}-services"
   monitor_type      = "DIMENSIONAL"
   monitor_dimension = "SERVICE"
 }
 
 resource "aws_ce_anomaly_subscription" "email" {
-  count            = var.owns_account_settings ? 1 : 0
+  count            = var.create_anomaly_monitor || var.anomaly_monitor_arn != null ? 1 : 0
   name             = "${var.name}-anomalies"
   frequency        = "DAILY"
-  monitor_arn_list = [aws_ce_anomaly_monitor.services[0].arn]
+  monitor_arn_list = var.create_anomaly_monitor ? [aws_ce_anomaly_monitor.services[0].arn] : [var.anomaly_monitor_arn]
 
   subscriber {
     type    = "EMAIL"

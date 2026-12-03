@@ -47,3 +47,9 @@ variable "instance_type" {
   type        = string
   default     = "t4g.small"
 }
+
+variable "create_load_balancer" {
+  description = "false: no NLB, clients call an NGINX instance directly (new AWS accounts may need Support to enable load balancers)"
+  type        = bool
+  default     = true
+}

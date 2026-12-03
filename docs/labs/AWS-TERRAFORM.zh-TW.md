@@ -76,6 +76,18 @@ make aws-destroy
 
 **預算**：finops 模組會設 US$50／月的預算，50%、80%、100% 和預測超支時寄信。建好後到信箱確認 AWS Budgets 的訂閱信。
 
+## 4.1 新帳號第一次 apply 會遇到的限制（實際踩過）
+
+| 錯誤 | 原因 | 處理 |
+| --- | --- | --- |
+| `This AWS account currently does not support creating load balancers` | 新帳號預設不能建立 Load Balancer，要由 AWS 開通 | 開 Support case（Account and billing，免費方案也能開）。等待期間在 `terraform.tfvars` 設 `create_load_balancer = false`，用戶端直接連 nginx-1 |
+| `Tag keys not found: Project` | 成本分配標籤要等**有標籤的資源被計費過一次**（約 24 小時）才查得到 | 第一次 apply 不啟用；隔天設 `activate_cost_allocation_tags = true` 再 apply |
+| `Limit exceeded on dimensional spend monitor creation` | 一個帳號只能有一個 SERVICE 類型的異常偵測 monitor，新帳號 AWS 已經自動建好一個 | 不另外建立，把告警訂閱掛到既有的 monitor（`anomaly_monitor_arn`） |
+| S3 lifecycle `'Days' in the Expiration action ... must be greater than ... Transition` | dev 的保存期限 30 天，不能晚於第 30 天才轉 Standard-IA | 保存期限短於轉換天數時，不建立轉換規則 |
+| `Spot Instance Requests` 配額 8 vCPU | 新帳號配額低 | 控制面改 On-Demand（架構上也比較合理），並申請提高 Spot 配額 |
+
+這些錯誤 `terraform validate` 都抓不到，因為它們取決於**帳號狀態、配額和 API 的商業規則**，只有真的 plan 或 apply 時才會出現。
+
 ## 5. 加分練習（做了可以講）
 
 - 故意讓兩個終端機同時 `terraform apply`，看第二個被 lock 擋住的訊息。

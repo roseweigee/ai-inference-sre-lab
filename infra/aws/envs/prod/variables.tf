@@ -41,3 +41,9 @@ variable "client_cidrs" {
   description = "Networks allowed to call the endpoint (e.g. office / partner ranges)"
   type        = list(string)
 }
+
+variable "create_load_balancer" {
+  description = "Set false while AWS has not enabled load balancers for a new account (endpoint becomes nginx-1 directly)"
+  type        = bool
+  default     = true
+}

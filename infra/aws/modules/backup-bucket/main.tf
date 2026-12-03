@@ -25,19 +25,27 @@ resource "aws_s3_bucket_public_access_block" "this" {
   restrict_public_buckets = true
 }
 
+locals {
+  # S3 rejects a rule whose expiration is not later than its transitions, so short retention
+  # (dev: 30 days) keeps objects in STANDARD and simply expires them.
+  transitions = [for t in [
+    { days = 30, storage_class = "STANDARD_IA" },
+    { days = 90, storage_class = "GLACIER_IR" },
+  ] : t if t.days < var.retention_days]
+}
+
 resource "aws_s3_bucket_lifecycle_configuration" "this" {
   bucket = aws_s3_bucket.this.id
   rule {
     id     = "tiering"
     status = "Enabled"
     filter {}
-    transition {
-      days          = 30
-      storage_class = "STANDARD_IA"
-    }
-    transition {
-      days          = 90
-      storage_class = "GLACIER_IR"
+    dynamic "transition" {
+      for_each = local.transitions
+      content {
+        days          = transition.value.days
+        storage_class = transition.value.storage_class
+      }
     }
     expiration { days = var.retention_days }
     noncurrent_version_expiration { noncurrent_days = 30 }

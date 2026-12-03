@@ -60,6 +60,7 @@ module "ingress" {
   admin_cidrs          = var.admin_cidrs
   allowed_client_cidrs = var.client_cidrs
   instance_count       = 2
+  create_load_balancer = var.create_load_balancer
 }
 
 module "cluster" {
@@ -78,10 +79,10 @@ module "cluster" {
 }
 
 module "finops" {
-  source                = "../../modules/finops"
-  name                  = local.name
-  project_tag_value     = local.project
-  monthly_budget_usd    = var.monthly_budget_usd
-  alert_emails          = var.alert_emails
-  owns_account_settings = false # dev already owns the account-level settings
+  source             = "../../modules/finops"
+  name               = local.name
+  project_tag_value  = local.project
+  monthly_budget_usd = var.monthly_budget_usd
+  alert_emails       = var.alert_emails
+  # account-wide settings (cost allocation tags, anomaly subscription) are owned by dev
 }

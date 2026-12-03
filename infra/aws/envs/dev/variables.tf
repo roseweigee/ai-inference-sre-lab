@@ -36,3 +36,21 @@ variable "gpu_agent_count" {
   type        = number
   default     = 0
 }
+
+variable "create_load_balancer" {
+  description = "Set false while AWS has not enabled load balancers for a new account (endpoint becomes nginx-1 directly)"
+  type        = bool
+  default     = true
+}
+
+variable "activate_cost_allocation_tags" {
+  description = "true about a day after the first apply (AWS must have billed a tagged resource first)"
+  type        = bool
+  default     = false
+}
+
+variable "anomaly_monitor_arn" {
+  description = "ARN of the account's existing SERVICE anomaly monitor (aws ce get-anomaly-monitors); null = no subscription"
+  type        = string
+  default     = null
+}

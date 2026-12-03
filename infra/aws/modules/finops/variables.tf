@@ -35,8 +35,20 @@ variable "cost_allocation_tags" {
   default = ["Project", "Environment", "CostCenter"]
 }
 
-variable "owns_account_settings" {
-  description = "Cost allocation tags and the SERVICE anomaly monitor are per account (one SERVICE monitor allowed): true in one environment only"
+variable "activate_cost_allocation_tags" {
+  description = "Account-wide. Set true only after tagged resources have been billed once (~24 h), and in one environment only"
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "create_anomaly_monitor" {
+  description = "Create a SERVICE anomaly monitor. Only one per account is allowed and new accounts already have AWS's default one"
+  type        = bool
+  default     = false
+}
+
+variable "anomaly_monitor_arn" {
+  description = "Existing monitor to subscribe to: aws ce get-anomaly-monitors --query 'AnomalyMonitors[].MonitorArn'"
+  type        = string
+  default     = null
 }

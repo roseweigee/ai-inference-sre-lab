@@ -3,7 +3,7 @@ output "security_group_id" {
 }
 
 output "nlb_dns_name" {
-  value = aws_lb.this.dns_name
+  value = var.create_load_balancer ? aws_lb.this[0].dns_name : null
 }
 
 output "instances" {

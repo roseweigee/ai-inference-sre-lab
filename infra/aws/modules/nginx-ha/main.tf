@@ -50,6 +50,16 @@ resource "aws_vpc_security_group_ingress_rule" "nginx_from_nlb" {
   to_port                      = tonumber(each.value)
 }
 
+# Without an NLB, clients reach the NGINX instances directly
+resource "aws_vpc_security_group_ingress_rule" "nginx_direct" {
+  for_each          = var.create_load_balancer ? {} : { for pair in setproduct(var.allowed_client_cidrs, [80, 443]) : "${pair[0]}-${pair[1]}" => pair }
+  security_group_id = aws_security_group.nginx.id
+  cidr_ipv4         = each.value[0]
+  ip_protocol       = "tcp"
+  from_port         = each.value[1]
+  to_port           = each.value[1]
+}
+
 resource "aws_vpc_security_group_ingress_rule" "nginx_ssh" {
   for_each          = toset(var.admin_cidrs)
   security_group_id = aws_security_group.nginx.id
@@ -93,6 +103,7 @@ resource "aws_instance" "nginx" {
 
 # ---------- NLB ----------
 resource "aws_lb" "this" {
+  count                            = var.create_load_balancer ? 1 : 0
   name                             = "${var.short_name}-nlb" # AWS limit: 32 characters
   load_balancer_type               = "network"
   internal                         = false
@@ -102,7 +113,7 @@ resource "aws_lb" "this" {
 }
 
 resource "aws_lb_target_group" "tcp" {
-  for_each             = toset(["80", "443"])
+  for_each             = var.create_load_balancer ? toset(["80", "443"]) : toset([])
   name                 = "${var.short_name}-tg-${each.value}" # AWS limit: 32 characters
   port                 = tonumber(each.value)
   protocol             = "TCP" # TLS passes through; NGINX terminates it
@@ -120,15 +131,15 @@ resource "aws_lb_target_group" "tcp" {
 }
 
 resource "aws_lb_target_group_attachment" "nginx" {
-  for_each         = { for pair in setproduct(["80", "443"], range(var.instance_count)) : "${pair[0]}-${pair[1]}" => pair }
+  for_each         = var.create_load_balancer ? { for pair in setproduct(["80", "443"], range(var.instance_count)) : "${pair[0]}-${pair[1]}" => pair } : {}
   target_group_arn = aws_lb_target_group.tcp[each.value[0]].arn
   target_id        = aws_instance.nginx[each.value[1]].id
   port             = tonumber(each.value[0])
 }
 
 resource "aws_lb_listener" "tcp" {
-  for_each          = toset(["80", "443"])
-  load_balancer_arn = aws_lb.this.arn
+  for_each          = var.create_load_balancer ? toset(["80", "443"]) : toset([])
+  load_balancer_arn = aws_lb.this[0].arn
   port              = tonumber(each.value)
   protocol          = "TCP"
   default_action {

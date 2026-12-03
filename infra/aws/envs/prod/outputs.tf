@@ -1,6 +1,6 @@
 output "endpoint" {
-  description = "Inference endpoint through NLB → NGINX → vLLM"
-  value       = "https://${module.ingress.nlb_dns_name}/v1/completions"
+  description = "Inference endpoint: NLB → NGINX → vLLM, or nginx-1 directly when there is no NLB"
+  value       = "https://${coalesce(module.ingress.nlb_dns_name, values(module.ingress.instances)[0].public_ip)}/v1/completions"
 }
 
 output "server_public_ip" {

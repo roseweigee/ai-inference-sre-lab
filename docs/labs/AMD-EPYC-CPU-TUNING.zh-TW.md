@@ -1,12 +1,14 @@
-# AMD EPYC 上的 LLM CPU 推論調校：throttling 98% → 36%，吞吐量 +18.5%
+# AMD EPYC 上的 CPU 調校：LLM 推論 +18.5%、PostgreSQL +10.2%
 
-**AMD EPYC Genoa (m7a) · vLLM CPU 後端 · Kubernetes CPU Manager · cgroup CFS · 成本/每百萬 token**
+**AMD EPYC Genoa (m7a) · vLLM CPU 後端 · PostgreSQL · Kubernetes CPU Manager · cgroup CFS · perf / flame graph · 成本/每百萬 token**
 
 | 做了什麼 | 結果 |
 |---|---|
 | 在 AMD EPYC 9R14（AWS m7a.2xlarge）上跑 vLLM CPU 推論，發現 CPU throttling 約 90% | 追到根因：執行緒數與 CPU 配額不對齊 |
 | 應用層修正 → kubelet 層修正（CPU Manager static + Guaranteed QoS） | 同樣連續壓測 8 分鐘：throttling 98.5% → **35.7%**，吞吐量 179.79 → **213.05 tok/s（+18.5%）**，p50 5.68 → 4.80 秒（−15%） |
 | 換算成本 | 每百萬 token US\$0.91 → **US\$0.77**（−15%），比 GCP C3D 上的同一套服務快 18% |
+| perf + flame graph 分析剩下的 36% throttling，再用實驗驗證 | 來源是 OpenMP 空轉；把它關掉 throttling 歸零但吞吐量 **−12%**，所以保留 vLLM 預設 |
+| 同一套方法用在 PostgreSQL（pgbench，配額 4 顆） | 連線數用滿配額時 throttling 97% → **26%**，吞吐量 89,571 → **98,723 tps（+10.2%）** |
 
 所有數字都來自 2026-12-03 當天的實測輸出。
 測試環境怎麼建的（Terraform + Ansible）見 [用 Terraform + Ansible 在 AWS 建置 LLM 推論平台](AWS-PLATFORM.zh-TW.md)。
@@ -539,7 +541,45 @@ envs_dict["KMP_BLOCKTIME"] = os.environ.get("VLLM_KMP_BLOCKTIME", "5")
 
 ### 6.4 Profiling：16 clients、Guaranteed
 
-{{PG_PROFILE}}
+和 §5 同一套工具：16 個連線、Guaranteed（4 顆獨佔核）持續壓測時，在節點上跑 `perf record -a`（30 秒，23,760 個樣本）和 `perf stat -a`（30 秒）。這段期間 pgbench 量到 82,512 tps、平均延遲 0.194 ms，跟 §6.2 的 16 clients 一致。
+
+![PostgreSQL 的 flame graph（底部）](img/aws/30-flamegraph-postgres.png)
+
+原始互動版：`bench/perf/results/flamegraph-postgres-20261203.svg`。
+
+**整台 8 顆 vCPU 的時間：**
+
+| 程序 | 占整台 | 約幾顆 CPU |
+|---|---|---|
+| `postgres`（所有連線的後端程序） | 36.9% | 2.95 |
+| `swapper`（閒置，以及閒置核上處理網路中斷） | 61.8% | 4.94 |
+| 其他（loki、vault、k3s-agent…） | 1.3% | 0.10 |
+
+**`postgres` 的 36.9% 花在哪：**
+
+| 類別 | 占整台 | 占 postgres 的比例 | 主要函式 |
+|---|---|---|---|
+| PostgreSQL 本身（解析、規劃、執行查詢、讀 shared buffers） | 約 15.6% | 約 42% | `postgres`（13.2%）、`libc`（2.5%）；官方 image 沒有符號，只看得到位址 |
+| **把結果送回用戶端** | 13.0% | 35% | `sendto` → `tcp_sendmsg` → `ip_output` → `vxlan_xmit`（Pod 網路的 VXLAN 封裝） |
+| 等待、接收下一個請求 | 4.8% | 13% | `epoll_wait`、`recvfrom` |
+| 其他核心工作（排程、page fault…） | 約 3.5% | 約 10% | `__schedule`、`finish_task_switch` |
+
+**硬體計數器（`perf stat -a`，30 秒）：**
+
+| 指標 | PostgreSQL（16 clients） | 對照：vLLM（§5.4） |
+|---|---|---|
+| IPC | **0.79** | 1.18 |
+| cache misses / 千條指令（MPKI） | **23.9** | 3.1 |
+| context switches / 秒 | **約 140,000**（每筆交易約 1.7 次） | 約 5,500 |
+| cpu-migrations / 秒 | 約 33,000 | 約 160 |
+
+**解讀：**
+
+- **一筆主鍵查詢，資料庫本身只占不到一半。** 其餘大部分是 Linux 網路堆疊：每筆交易都要收一個封包、送一個封包、睡一次再被喚醒。PostgreSQL 執行查詢本身很快（資料都在記憶體裡），貴的是「一來一回」。
+- **Kubernetes 的網路也有成本。** k3s 預設用 flannel 的 VXLAN overlay：每個送出的封包都要再包一層 UDP 標頭（`vxlan_xmit`，整台 4.3%），經過 Service 的 netfilter 規則（`nft_do_chain`，3.5%）。這些都算在資料庫的 CPU 裡。
+- **跟 vLLM 的差別是兩種完全不同的 CPU 工作。** vLLM 是長時間的矩陣運算，IPC 高、快取命中好、很少切換；PostgreSQL 點查詢是大量很短的系統呼叫和程序切換，IPC 低、MPKI 高 8 倍，每秒切換 14 萬次。所以在 PostgreSQL 上，「獨佔核」的好處除了不提早燒完配額，也包括程序留在同一組核上、快取比較熱（§6.3 每筆交易的 CPU 時間 45.0 → 40.5 µs）。
+- **能怎麼優化（這次沒有實作）：** 減少來回次數（批次查詢、pipeline 模式）；用連線池把同時執行的查詢數壓在核心數附近；對延遲敏感的資料庫，改用不經 overlay 的網路（hostNetwork，或不封裝的 CNI 模式），省下 VXLAN 和 netfilter 的開銷。
+- **限制：** 官方 postgres image 的執行檔沒有除錯符號，flame graph 上 PostgreSQL 內部的函式只看得到位址；要看到 `ExecutorRun`、`index_getnext` 這些名稱，要裝 `postgresql-17-dbgsym`。`swapper` 裡也有一部分是閒置核在處理網路中斷，這部分不算在 pod 的配額裡。
 
 ### 6.5 限制
 
@@ -610,6 +650,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 5. **用成本講效能**：同機器、同價錢，每百萬 token US\$0.91 → US\$0.77（−15%）。
 6. **throttling 是訊號，不是目標**：98.5% 的 throttling 是真瓶頸（修掉 +18.5%）；修正後剩下的 36% 是 OpenMP 空轉的副作用，硬把它降到 0 反而慢 12%（§5.6）。
 7. **讀原始碼比猜設定快**：`KMP_BLOCKTIME` 從外面設沒用，是讀 vLLM 原始碼才發現被寫死；驗證設定要問執行時本身（`KMP_SETTINGS`），不要只看 `/proc/<pid>/environ`。
+8. **同樣是「CPU 時間」，內容可能完全不同**：vLLM 是矩陣運算（IPC 1.18、MPKI 3.1），PostgreSQL 點查詢有一半以上在核心網路堆疊（IPC 0.79、MPKI 23.9、每秒 14 萬次切換）。調校前先用 perf 看清楚是哪一種。
 
 一分鐘摘要（STAR）：
 
@@ -627,7 +668,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 - [x] `make experiments-blocktime`（§5.6）：0 讓 throttling 歸零但吞吐量 −12%，vLLM 預設的 5 是對的。
 - [ ] blocktime 實驗補跑 A2（掛載改過的檔案但不設變數），並每組重複 3 次。
 - [ ] 修正前（auto、Burstable）也跑一次 profiling，比較兩邊的空轉比例。
-- [ ] PostgreSQL：每點重複 3 次；加上寫入測試（TPC-B）；用 PgBouncer 限制連線數，和 Guaranteed 比較效果。
+- [ ] PostgreSQL：每點重複 3 次；加上寫入測試（TPC-B）；用 PgBouncer 限制連線數，和 Guaranteed 比較效果；裝 dbgsym 看 PostgreSQL 內部函式；hostNetwork vs VXLAN 的差距。
 - [ ] 用 AMD uProf 只量 Worker 執行緒的 IPC、L3 miss，判斷 GEMM 是受限於計算還是記憶體頻寬。
 - [ ] `ONEDNN_JIT_PROFILE=1` 解析 JIT 符號；用 py-spy 確認 EngineCore 的忙等迴圈在哪個 Python 函式。
 - [ ] CCX 實驗：需要 m7a.4xlarge 以上（等 Spot 配額）。

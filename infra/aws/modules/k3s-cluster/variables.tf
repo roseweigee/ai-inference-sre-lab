@@ -49,8 +49,15 @@ variable "gpu_agent_count" {
 }
 
 variable "use_spot" {
-  type    = bool
-  default = true
+  description = "Run agents (inference nodes) on Spot"
+  type        = bool
+  default     = true
+}
+
+variable "server_use_spot" {
+  description = "Also run the k3s server on Spot (cheaper, but an interruption takes the control plane down)"
+  type        = bool
+  default     = false
 }
 
 variable "ingress_security_group_id" {

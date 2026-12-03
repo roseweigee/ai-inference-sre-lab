@@ -129,7 +129,8 @@ resource "aws_instance" "node" {
   # Spot: up to ~60-70% cheaper. Persistent + stop = the VM comes back after an interruption with its disk,
   # like the GCP Spot setup this replaces (and like the node-down drill).
   dynamic "instance_market_options" {
-    for_each = var.use_spot ? [1] : []
+    # the API server stays On-Demand unless asked: losing it to a Spot interruption stops the whole cluster
+    for_each = var.use_spot && (each.value.role != "server" || var.server_use_spot) ? [1] : []
     content {
       market_type = "spot"
       spot_options {

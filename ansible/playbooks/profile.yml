@@ -58,8 +58,11 @@
       become: false
 
     - name: Unpack on this machine
-      ansible.builtin.unarchive:
-        src: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}.tgz"
-        dest: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}/"
+      # Plain tar instead of ansible.builtin.unarchive: unarchive insists on GNU tar, and macOS ships bsdtar.
+      # Both read a .tgz the same way, so the command works on a Mac and on Linux.
+      ansible.builtin.command: >-
+        tar xzf {{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}.tgz
+        -C {{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}/
       delegate_to: localhost
       become: false
+      changed_when: true

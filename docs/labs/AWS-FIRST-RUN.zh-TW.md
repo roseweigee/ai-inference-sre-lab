@@ -482,14 +482,11 @@ curl -sk "$ENDPOINT" -H "Authorization: Bearer $VLLM_API_KEY" \
   - 單節點或剩餘容量不足時，rolling update 的 surge 策略會死結。
   - 正式環境的解法是留 headroom（N+1 容量），或對這類工作負載改用 `Recreate` 策略，接受短暫中斷。
 
-### 3.10 Grafana 的兩個假象
+### 3.10 看 Grafana 要注意的兩件事
 
-1. **儀表板跟著 pod 名稱走**。新 pod 起來後，Grafana 預設還停在舊 pod，看起來像「沒資料」：
-
-   ![舊 pod 已刪除，No data](img/aws/17-grafana-old-pod-no-data.png)
-
-2. **rate 視窗會把短的壓測抹平**。一輪 c=8、40 個請求只跑三十幾秒，`rate(...[5m])` 會把它平均掉。修正後的 throttling 圖看起來只到 25%，CPU 也只有 0.9 核。這不代表 vLLM 只用了 0.9 核，是視窗太長。
-   - 所以後面改用 **cgroup `cpu.stat` 的前後差值**來算，不靠 Grafana。
+1. **儀表板是用 pod 名稱篩選的**。pod 重建後名稱會變（例如 `...-78449c779f-5mzq6` 變成 `...-57bc6784b6-hz78l`），要在上方的 pod 下拉選單切到新的 pod，才看得到新資料。
+2. **rate 視窗會把短的壓測抹平**。一輪 c=8、40 個請求只跑三十幾秒，`rate(...[5m])` 會把它跟前後的閒置時間平均在一起，所以圖上的峰值會比實際低。
+   - 圖適合看趨勢、做前後對比（§4.4）。要精確的數字，改用 **cgroup `cpu.stat` 的前後差值**。
 
 ### 3.11 從筆電打 NGINX：160 個請求全錯
 
@@ -583,6 +580,24 @@ kubectl -n llm patch isvc vllm-cpu --type=json -p='[
 
 ![bind 0-5 第一次](img/aws/15-bench-bind-0-5.png)
 ![bind 0-5 第二次](img/aws/18-bench-bind-0-5-rerun.png)
+
+**Grafana 前後對比**（同一個面板、同樣的 15 分鐘視窗）：
+
+![Grafana 修正前後對比](img/aws/20-grafana-before-after.png)
+
+| | 修正前（auto，7 條執行緒） | 修正後（bind 0-5，6 條執行緒） |
+|---|---|---|
+| CPU Throttling | 壓測期間整段 **90% 以上** | 峰值約 **25%** |
+| CPU Usage | 爬到貼著 limit 6 | 約 0.9 |
+| 壓測長度 | c=1→2→4→8 連跑約 10 分鐘 | 兩輪 c=8，每輪約半分鐘 |
+
+讀圖要注意：
+
+- **Throttling 是比例**（被暫停的週期 ÷ 總週期），壓測長短對它影響比較小，所以這一列可以直接比：從 90% 以上降到 25% 左右。
+- **CPU Usage 不能直接比**：修正後的壓測很短，被 5 分鐘的 rate 視窗跟閒置時間平均掉了，0.9 不代表 vLLM 只用了 0.9 核（§3.10）。
+- 修正後的精確值用 `cpu.stat` 差值算是 31.6%，而且這個視窗包含閒置時間（下面會說明）。
+
+修正前，CPU 用量一直貼著 limit，九成的 CFS 週期都被暫停。修正後執行緒數等於 limit，大部分週期內做得完，不再被卡住。
 
 **為什麼第一次比較慢**：重啟後的暖機效應。
 

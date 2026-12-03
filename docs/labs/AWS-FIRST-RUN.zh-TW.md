@@ -77,7 +77,266 @@ Grafana 和 vLLM log 是 UTC，所以截圖上的 04:xx 就是台灣的 12:xx。
 
 ![兩個節點 Ready](img/aws/01-k3s-nodes-ready.png)
 
-`INTERNAL-IP` 是 10.20.0.x，`EXTERNAL-IP` 是 `<none>`。叢集節點在私有子網路裡，對外只開 NGINX。
+`INTERNAL-IP` 是 10.20.0.x，這是節點之間溝通用的位址（k3s 用 `--node-ip` 指定）。`EXTERNAL-IP` 是 `<none>`，因為 k3s 沒被告知公網 IP。
+
+節點其實放在**公有子網路**、也有公網 IP（ssh 和 kubectl 要用），但 Security Group 只對 `admin_cidrs`（我自己的 IP）開 22 和 6443。為什麼不用私有子網路，見 §2.5。
+
+### 2.1 整條流程：一張圖
+
+這個 lab 用三層工具，每一層只管自己那一段：
+
+| 層 | 工具 | 管什麼 | 狀態存在哪 |
+|---|---|---|---|
+| 基礎設施 | Terraform | VPC、子網路、SG、EC2、IAM、S3、預算 | S3 上的 tfstate |
+| 主機設定 | Ansible | 裝套件、裝 k3s、加入叢集、NGINX 設定 | 沒有狀態，靠冪等（重跑結果一樣） |
+| 叢集內 | Helm / kubectl（由 Ansible 呼叫） | 監控、Vault、KServe、vLLM | Kubernetes etcd（k3s 預設 SQLite） |
+
+```
+ 你的 Mac
+   │
+   │ ① make aws-plan / aws-apply        (Terraform)
+   ▼
+ AWS：VPC + 4 台 EC2 + IAM + S3 + Budget
+   │
+   │ ② make inventory-aws               (Terraform output → hosts.ini)
+   ▼
+ ansible/inventory/hosts.ini：每台機器的公網 IP（ssh 用）+ 私網 IP（叢集用）
+   │
+   │ ③ make cluster                     (Ansible site.yml，ssh 進每台機器)
+   ▼
+ k3s-server + k3s-agent-1 組成叢集
+   │
+   │ ④ make kubeconfig                  (Ansible 把 k3s.yaml 抓回 Mac)
+   ▼
+ Mac 上的 kubectl 可以管叢集
+   │
+   │ ⑤ make stack                       (Ansible → Helm/kubectl)
+   ▼
+ 監控、Loki、Vault、cert-manager、KServe、vLLM 都在跑
+   │
+   │ ⑥ make vllm-nodeport               (kubectl：開 30080)
+   │ ⑦ make nginx                       (Ansible ssh 進 2 台 NGINX)
+   ▼
+ Internet ──443──▶ NGINX ──30080──▶ vLLM
+```
+
+**原則：每一層的輸出，是下一層的輸入。**
+
+- Terraform 建好機器後，把 IP 用 output 交出去。
+- Ansible 拿這些 IP 去設定機器，最後產生 kubeconfig。
+- kubectl / Helm 拿 kubeconfig 去管叢集。
+
+整條流程中，**沒有任何一個 IP 是手打的**。機器重建、IP 變了，只要從 ② 重跑。
+
+### 2.2 第 ① 步：Terraform 建了什麼
+
+**第 0 步：bootstrap（整個帳號只跑一次）**
+
+`infra/aws/bootstrap` 建 Terraform 自己要用的東西。這是雞生蛋的問題：state 要放在 S3，但 S3 bucket 本身也要有人建，所以 bootstrap 用本機 state 建出 bucket，之後所有環境都用它。
+
+| 資源 | 用途 |
+|---|---|
+| S3 bucket `ai-inference-sre-lab-tfstate-<ACCOUNT_ID>` | 存 dev/prod 的 tfstate，開 versioning（可以回到上一版 state）和加密 |
+| IAM OIDC provider（GitHub） | 讓 GitHub Actions 用短效 token 換 AWS 憑證 |
+| IAM role `ai-inference-sre-lab-github-plan` | CI 用，只能讀，只能 `plan` |
+
+**dev 環境：`infra/aws/envs/dev/main.tf` 組合 5 個模組**
+
+```
+module.network  --vpc_id, subnet_ids-->  module.ingress (nginx-ha)
+module.network  --vpc_id, subnet_ids-->  module.cluster (k3s-cluster)
+module.ingress  --security_group_id--->  module.cluster
+module.backups  --backup_bucket_arn--->  module.cluster
+module.finops   (independent: budget and cost alerts)
+```
+
+模組之間靠 output → input 串起來，Terraform 從這些引用推出建立順序：先 network，再 ingress 和 backups，最後 cluster。
+
+| 模組 | 建了什麼 | 重點設計 |
+|---|---|---|
+| `network` | VPC `10.20.0.0/16`、公有子網路（`cidrsubnet` 切成 /24）、Internet Gateway、路由表、**S3 Gateway Endpoint** | 不建 NAT Gateway（見 §2.5）。S3 endpoint 讓節點到 S3 的流量不出 VPC，而且免費 |
+| `k3s-cluster` | 2 台 EC2、server 的 Elastic IP、key pair、SG、IAM role + instance profile | server On-Demand、agent Spot（`persistent`，被收回後會再開）。強制 IMDSv2。IAM 只給 SSM 和備份 bucket 的權限 |
+| `nginx-ha` | 2 台 t4g.small（ARM）、SG、（可選）NLB + target group + listener | `create_load_balancer=false` 時不建 NLB，SG 改成允許直連 |
+| `backup-bucket` | Velero 用的 S3 bucket（versioning、加密、擋公開存取、dev 保留 30 天） | transition 只保留比保留期限短的 |
+| `finops` | 月預算 + email 告警、異常偵測訂閱、（可選）成本分攤標籤 | 新帳號限制都做成開關（§3.5） |
+
+**為什麼 server 要 Elastic IP**：
+
+- kubeconfig 和 k3s 的 TLS 憑證（`--tls-san`）都綁 server 的公網 IP。
+- 沒有 EIP 的話，機器 stop/start 後 IP 會變，kubeconfig 就連不上，憑證也對不上。
+- agent 不需要，因為 agent 是用**私網 IP** 連 server 的。
+
+**Security Group 規則（叢集節點）**：
+
+| 規則 | 來源 | 埠 | 為什麼 |
+|---|---|---|---|
+| `admin_ssh` | `admin_cidrs` | 22 | Ansible 要 ssh |
+| `admin_api` | `admin_cidrs` | 6443 | Mac 上的 kubectl |
+| `intra_cluster` | 同一個 SG | 全部 | 節點之間：flannel VXLAN、kubelet 10250、etcd 等 |
+| `from_ingress` | NGINX 的 SG | 30080 | 只有 NGINX 能打 NodePort，網際網路打不到 |
+| egress | 0.0.0.0/0 | 全部 | 拉映像、裝套件、下載模型 |
+
+`from_ingress` 的來源是**另一個 SG**，不是 IP。NGINX 換機器、換 IP 都不用改規則，這是 AWS 上「用身分而不是用位址」做存取控制的寫法。
+
+### 2.3 第 ② 步：Terraform → Ansible 的交接
+
+```bash
+make inventory-aws        # = ./infra/aws/render-inventory.sh dev
+```
+
+- Terraform 的 `ansible_inventory` output 用 `templatefile()` 套 `infra/aws/templates/hosts.ini.tftpl`，直接吐出完整的 Ansible inventory。
+- 每台機器有兩個 IP：
+  - `ansible_host` = 公網 IP，Mac 用它 ssh 進去。
+  - `private_ip` = 私網 IP，叢集內部互連、NGINX upstream 都用它。
+
+產出長這樣（IP 用佔位符）：
+
+```ini
+[server]
+k3s-server ansible_host=<公網> private_ip=10.20.0.x
+[agents]
+k3s-agent-1 ansible_host=<公網> private_ip=10.20.0.110
+[nginx]
+nginx-1 ansible_host=<公網> private_ip=10.20.0.x
+nginx-2 ansible_host=<公網> private_ip=10.20.0.x
+```
+
+- **為什麼不手寫 inventory**：Spot 機器被收回再開時，公網 IP 會變。手寫一定會忘記改。由 Terraform 產生，state 就是唯一的真相來源。
+- **每次 `apply` 之後都要重跑 ②**。
+- 共用變數在 `ansible/inventory/group_vars/all.yml`：k3s 版本 `v1.30.6+k3s1`；server 的私網和公網 IP 由 `hostvars` 從 inventory 推出來，不寫死。
+
+### 2.4 第 ③–⑦ 步：Ansible 跑了什麼
+
+**③ `make cluster` → `ansible/playbooks/site.yml`**
+
+一個 playbook 裡有 4 個 play，依序執行：
+
+| Play | 跑在哪 | 做什麼 | 為什麼 |
+|---|---|---|---|
+| Common node prep | 所有 k3s 節點 | 裝 curl、numactl、linux-tools、jq；`swapoff -a`；記錄 `lscpu` | kubelet 要求關 swap；CPU 型號是效能報告的證據 |
+| Install k3s server | k3s-server | 官方腳本裝指定版本的 k3s server | 見下面的參數說明 |
+| Join agents | k3s-agent-1 | 用 server 的私網 IP 和 token 加入叢集 | token 從 server 讀出來，用 `hostvars` 傳給 agent，不落地 |
+| Verify + taint | k3s-server | 等所有節點 Ready；給 server 打 `NoSchedule` taint | 讓工作負載只跑在 agent 上 |
+
+server 的安裝參數：
+
+| 參數 | 為什麼 |
+|---|---|
+| `INSTALL_K3S_VERSION=v1.30.6+k3s1` | 釘版本，重建結果才一致；升版用 `make upgrade` |
+| `--tls-san <公網 IP>` | API server 憑證要包含公網 IP，Mac 才能用 TLS 連 |
+| `--node-ip <私網 IP>` | 叢集內部用私網通訊，不繞公網 |
+| `--node-name k3s-server` | 節點名用 inventory 名稱，不用 AWS 的 `ip-10-20-0-x`。重建機器時才不會冒出一個新節點、舊的永遠 NotReady |
+| `--disable traefik` | 不用 k3s 內建的 ingress，入口統一由外部 NGINX 處理 |
+| `--write-kubeconfig-mode 644` | 讓 ④ 能讀 kubeconfig |
+
+**冪等**：安裝 task 有 `creates: /usr/local/bin/k3s`，已經裝過就跳過。所以 `make cluster` 可以放心重跑。
+
+**副作用（下午踩到的）**：因為 server 有 taint，KServe controller 和 cert-manager 也都跑在 agent 上。drain agent 時它們一起被趕走，webhook 就暫時不能用（見 §5.3）。
+
+**④ `make kubeconfig` → `fetch-kubeconfig.yml`**
+
+1. 從 server 抓 `/etc/rancher/k3s/k3s.yaml` 到 repo 根目錄的 `kubeconfig`（已在 `.gitignore`）。
+2. 把裡面的 `https://127.0.0.1:6443` 換成 `https://<server 公網 IP>:6443`。
+
+Makefile 會 `export KUBECONFIG=$(CURDIR)/kubeconfig`，所以用 make 跑的指令都會打到對的叢集。但**自己開的終端機視窗要手動 export**（§3.6）。
+
+**⑤ `make stack` → `deploy-stack.yml`**
+
+依賴關係決定順序：
+
+| 順序 | 元件 | 命名空間 | 為什麼在這個位置 |
+|---|---|---|---|
+| 1 | Helm repos | — | 後面的 chart 都從這裡來 |
+| 2 | kube-prometheus-stack（Prometheus、Grafana、Alertmanager） | monitoring | 先有監控，後面的元件一起來就有指標 |
+| 3 | Loki + Promtail | monitoring | 集中 log |
+| 4 | Vault（**dev mode**） | vault | 放 API key。dev mode 資料在記憶體、重啟就沒了，只適合 lab |
+| 5 | cert-manager | cert-manager | KServe 的 webhook 需要 TLS 憑證，由它簽 |
+| 6 | KServe CRDs | kserve | 先讓 API server 認得 `InferenceService` 這個型別 |
+| 7 | KServe controller（**RawDeployment** 模式） | kserve | 不裝 Knative/Istio，直接產生 Deployment + Service，CPU lab 最輕量 |
+| 8 | 命名空間 `llm` | — | |
+| 9 | `vault-secret.yml`（import） | llm | port-forward 到 Vault → 沒有 key 就產生一把隨機 key 寫進 KV v2 → 讀回 → 建成 K8s Secret `vllm-api-key` |
+| 10 | vLLM InferenceService + PodMonitor | llm | isvc 引用 secret 當 API key；PodMonitor 讓 Prometheus 抓 vLLM 的 `/metrics` |
+| 11 | 等 isvc Ready（最多 900 s） | — | 第一次要拉映像、下載模型，很慢 |
+
+**為什麼 5 一定在 7 前面**：KServe 的 admission webhook 需要 cert-manager 簽的憑證。沒有 cert-manager，KServe controller 起不來，webhook 也不會通。
+
+**⑥ `make vllm-nodeport`**
+
+- KServe 建的 Service 是 ClusterIP，叢集外連不到。
+- `k8s/kserve/vllm-nodeport.yaml` 另外開一個 NodePort Service（30080 → vLLM），選中同一組 pod。
+- NodePort 在**每個節點**上都會開，所以 NGINX 打任何一個節點的 30080 都能到 vLLM。
+
+**⑦ `make nginx` → `nginx.yml`**（跑在 nginx-1、nginx-2）
+
+1. 裝 nginx、openssl。
+2. 憑證不存在才產生 self-signed（30 天）。冪等，重跑不會換憑證。
+3. 用 `nginx-vllm.conf.j2` 產生站台設定：
+   - `upstream vllm` 列出**每個 k3s 節點的私網 IP:30080**，從 inventory 的 `hostvars` 迴圈產生。
+   - `max_fails=3 fail_timeout=10s`：連續失敗 3 次就暫時踢掉那個節點。
+   - `proxy_next_upstream error timeout http_502 http_503` + `tries 2`：一個節點失敗就自動換下一個。
+   - 每個 client IP 限 10 req/s、burst 20：保護 CPU 推論不被單一呼叫者拖垮。
+   - 80 轉 443；`listen 443 ssl http2`（Ubuntu 24.04 的 nginx 1.24 還不支援 `http2 on;`）。
+4. 刪掉預設站台。
+5. **`nginx -t` 驗證通過才 reload**。設定寫錯也不會把正在跑的 NGINX 弄掛。
+
+### 2.5 一個請求怎麼走
+
+```
+curl https://<nginx-1 公網 IP>/v1/completions
+  │ ① SG：只允許 admin_cidrs 連 443（dev 只有我能打）
+  ▼
+nginx-1:443  TLS 終結、限流、記 log（含 upstream 位址與耗時）
+  │ ② proxy_pass http://vllm → 10.20.0.x:30080（私網）
+  │    SG：節點的 30080 只收來自 NGINX SG 的流量
+  ▼
+任一節點:30080  kube-proxy（iptables）NodePort 規則
+  │ ③ 轉到 vLLM pod 的 IP:8080（flannel VXLAN，跨節點也能到）
+  ▼
+vLLM pod（k3s-agent-1）  檢查 Bearer token（來自 Vault 同步的 Secret）→ 推論 → 回傳
+```
+
+**為什麼用公有子網路，而不是私有子網路加 NAT**：
+
+- 私有子網路的節點要上網（拉映像、下載模型）就要 NAT Gateway。NAT 每小時固定收費，經過它的每 GB 流量還要另收處理費；這個 lab 每次重建都要重新下載映像和模型，這筆費用跑不掉。
+- 這是 lab，所以選擇：公有子網路加嚴格的 SG（22 和 6443 只開給我的 IP，30080 只開給 NGINX）。
+- **正式環境**會改成私有子網路，用 NAT 或 VPC endpoint 出網，ssh 改用 SSM Session Manager（IAM role 已經掛了 SSM 權限，就是為此預留的）。
+
+### 2.6 一頁指令（從零到可以打 API）
+
+```bash
+# 0. 只做一次
+terraform -chdir=infra/aws/bootstrap init && terraform -chdir=infra/aws/bootstrap apply
+cp infra/aws/envs/dev/backend.hcl.example infra/aws/envs/dev/backend.hcl          # 填 state bucket
+cp infra/aws/envs/dev/terraform.tfvars.example infra/aws/envs/dev/terraform.tfvars  # 填 IP、公鑰、email
+
+# 1. 基礎設施
+make aws-plan          # init + plan -out=tfplan（先看清楚要建什麼）
+make aws-apply         # 只套用剛剛看過的那份 plan
+
+# 2. 交接
+make inventory-aws
+
+# 3–4. 叢集
+make cluster
+make kubeconfig && export KUBECONFIG=$PWD/kubeconfig
+kubectl get nodes -o wide
+
+# 5. 平台與模型
+make stack             # 最久的是等 vLLM 拉映像、下載模型
+kubectl -n llm get isvc
+
+# 6–7. 對外
+make vllm-nodeport
+make nginx
+curl -sk "$(terraform -chdir=infra/aws/envs/dev output -raw endpoint)" \
+  -H "Authorization: Bearer $VLLM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","prompt":"Hello","max_tokens":20}'
+
+# 收尾
+make aws-destroy
+```
+
+`plan -out` 加 `apply tfplan` 分兩步：apply 的一定是你看過的那份計畫。如果中間有人改了 state 或 code，apply 會拒絕，不會偷偷做別的事。
 
 ---
 
@@ -159,7 +418,7 @@ Grafana 和 vLLM log 是 UTC，所以截圖上的 04:xx 就是台灣的 12:xx。
 
 | # | 錯誤 | 根因 | 修法 |
 |---|---|---|---|
-| 1 | S3 lifecycle：expiration 天數不合法 | 備份保留 7 天，但規則裡有「30 天轉 IA」。AWS 要求 expiration 必須比所有 transition 晚 | transition 改成 dynamic block，只保留 `days < retention_days` 的 |
+| 1 | S3 lifecycle：expiration 天數不合法 | dev 備份保留 30 天，但規則裡也有「30 天轉 IA」。AWS 要求 expiration 必須**晚於**所有 transition，同一天也不行 | transition 改成 dynamic block，只保留 `days < retention_days` 的 |
 | 2–4 | Cost allocation tag key 找不到（×3） | tag 要先出現在**帳單**上（約 24 小時）才能啟用成成本分攤標籤 | 加 `activate_cost_allocation_tags`，預設 false，隔天再開 |
 | 5 | Anomaly monitor 超過上限 | 每個帳號只能有一個 SERVICE 類型的 monitor，AWS 已經自動建了一個 | 加 `create_anomaly_monitor = false`，用 `anomaly_monitor_arn` 訂閱既有的那個 |
 | 6 | `This AWS account currently does not support creating load balancers` | 新帳號要開 Support case 才能建 ELB | 加 `create_load_balancer`，暫時 false：不建 NLB，SG 開放直連 NGINX，`endpoint` output 用 `coalesce()` 退回 nginx-1 的 IP |
@@ -399,6 +658,16 @@ CPUs sharing an L3:  0-7
   - 先建目錄。
   - drain 之後的步驟全部包進 `block`，用 `always` 保證一定會啟動 agent 並 uncordon。
   - 這是維運腳本的基本原則：**改變狀態的步驟失敗時，也要把系統還原到可服務的狀態**。
+
+### 5.3 切完 policy 馬上改 isvc：webhook 沒有 endpoint
+
+- **現象**：playbook 成功了（`failed=0`），但接下來的 `kubectl patch isvc` 失敗：`failed calling webhook "inferenceservice.kserve-webhook-server.defaulter" ... no endpoints available`。
+- **根因**：
+  - server 有 NoSchedule taint（§2.4），所以 KServe controller 跑在 agent 上。
+  - drain agent 時它也被趕走，uncordon 之後要重新排程、啟動。
+  - 在它 Ready 之前，webhook Service 背後沒有 pod。API server 叫不到 webhook，就直接拒絕寫入。
+- **修法**：`bench/lib.sh` 加 `wait_platform`。切完 policy 後先等 cert-manager 和 kserve 的 Deployment 都 Available，再確認 webhook Service 真的有 endpoint，才繼續。
+- **學到**：drain 一個節點影響的不只是應用，還有跑在上面的控制器和 webhook。那段時間叢集會「讀得到、寫不進去」。正式環境的做法是讓控制面元件跑多副本加 PodDisruptionBudget，或固定放在不會被 drain 的節點上。
 
 ---
 

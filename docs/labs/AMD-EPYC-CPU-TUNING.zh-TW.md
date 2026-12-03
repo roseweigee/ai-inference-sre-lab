@@ -24,6 +24,7 @@ vLLM 在 CPU 上做推論時，用 OpenMP 開多條執行緒平行計算。Kuber
 1. **發現**：c=8 壓測時 Grafana 顯示 throttling 約 90%。vLLM 自動開了 7 條執行緒，但 limit 只有 6。
 2. **應用層修正**：手動綁 6 條，吞吐量 150.65 → 179.01 tok/s。但改進量測方法後發現 throttling 仍有 79–98.5%，治標不治本。
 3. **kubelet 層修正**：開 CPU Manager static policy + Guaranteed QoS，pod 拿到 6 顆獨佔核。vLLM 看到正確的 CPU 數量，自己切成「5 條推論執行緒 + 1 顆給 API server」。throttling 降到 **28–36%**（短測 28%，持續 8 分鐘 36%），連續壓測 8 分鐘的吞吐量 **213.05 tok/s**，比同樣條件下的應用層修正（179.79）高 **18.5%**。
+4. **Profiling（perf + flame graph）**：在 auto 設定下，vLLM pod 用了 5.97 顆 CPU，正好頂在 limit 6；其中約 24% 的配額花在 OMP 執行緒空轉（11.5% 整台）和 `sched_yield` 忙等（6.9%），而不是計算。這是 throttling 在函式層級的樣子（§5）。
 
 ---
 
@@ -294,7 +295,7 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 - 切換 policy 要 drain 節點，而且要刪掉 kubelet 的 `cpu_manager_state`，所以只適合在節點建立時就決定好，不適合線上頻繁切換。
 - 適合：延遲敏感、CPU 密集、長時間佔用的工作負載，像推論服務。不適合：大量小型、突發性的服務。
 
-**每百萬 token 成本**（同 §7.1 的配置，每小時 US\$0.5874）：
+**每百萬 token 成本**（同 §8.1 的配置，每小時 US\$0.5874）：
 
 | 設定 | tok/s | 每 1M token |
 |---|---|---|
@@ -306,7 +307,115 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 
 ---
 
-## 5. 跟 GCP 比
+## 5. Profiling：CPU 時間到底花在哪
+
+§3、§4 用 cgroup 的計數器證明了「被 throttle」，但沒有回答：**被 throttle 之前，那 6 顆 CPU 的時間在做什麼？** 這一節用 `perf` 直接看函式層級的熱點。
+
+### 5.1 怎麼量（`make profile-load`）
+
+```bash
+make profile-load
+```
+
+腳本 `bench/profile-under-load.sh` 依序做：
+
+1. **暖機**：先送 16 個請求，讓 JIT 編譯、快取都就緒，暖機期間不量。
+2. **背景負載**：在叢集內起一個壓測 Job（並發 8、600 個請求，約 6–7 分鐘）。
+3. **等 60 秒進入穩定狀態**，才開始量。
+4. 用 Ansible（`ansible/playbooks/profile.yml`）在推論節點上跑：
+   - `perf stat -a`：整台機器 60 秒的硬體計數器（cycles、instructions、cache-misses）。
+   - `perf record -a -g -F 99 -e cpu-clock`：30 秒、每顆 CPU 每秒取樣 99 次，連同呼叫堆疊。
+   - 產生 top-dso / top-symbols 報告和 flame graph（Brendan Gregg 的 FlameGraph 腳本）。
+5. 打包取回本機 `bench/perf/out/<節點>/`。
+
+幾個設計細節：
+
+- **為什麼是 99 Hz 不是 100 Hz**：核心很多計時器是每 10 ms 觸發一次，用 100 Hz 會跟它們同步，永遠取樣到同一個時間點，結果有偏差。
+- **為什麼用 `cpu-clock`**：它是軟體計時器，在 VM 上一定能用；硬體事件（cycles）在某些雲端 VM 上會被隱藏。這次 m7a 上硬體計數器其實是開放的（§5.4）。
+- **為什麼量整台（`-a`）**：要同時看到 vLLM、閒置、其他系統程序的比例，才知道 limit 6 顆是不是被用滿。
+
+量的是 `make stack` 部署的預設設定：**auto 綁核（7 條 OMP 執行緒）、Burstable、CPU limit 6**，也就是 §3 throttling 最嚴重的那組。
+
+### 5.2 結果：8 顆 vCPU 的時間分配
+
+整台 8 顆 vCPU × 30 秒 × 99 Hz ≈ 23,760 個樣本，跟實際拿到的數量一致，所以下面每個百分比都是「占整台 8 顆的比例」。
+
+![auto 設定下 8 顆 vCPU 的時間分配](img/aws/26-cpu-breakdown-auto.png)
+
+| 類別 | 占整台 | 約幾顆 CPU | 主要函式 |
+|---|---|---|---|
+| JIT 產生的矩陣運算 | 34.5% | 2.76 | `[perf-<pid>.map]`（執行期才產生的機器碼，perf 讀不到符號） |
+| 其他推論計算 | 14.9% | 1.19 | ATen 的 elementwise（`where`、`fill`、`copy`、`mul`、`argmax`）、vLLM 的 `cpu_attention::TileGemm82<BFloat16>`、oneDNN `brgemm_matmul` |
+| **OMP 空轉等待** | **11.5%** | **0.92** | `libiomp5` `kmp_flag_64<false,true>::wait` |
+| **`sched_yield` 忙等** | **6.9%** | **0.55** | EngineCore 的 `os.sched_yield()` 5.5%、Worker 的 1.4% |
+| 排程器其他 Python | 7.0% | 0.56 | EngineCore 的 `_PyEval_EvalFrameDefault` |
+| 其他程序 | 1.2% | 0.10 | k3s、containerd、vault、loki、promtail |
+| 閒置 | 24.1% | 1.93 | `swapper` / `cpuidle_enter_state` |
+
+**vLLM pod（Worker + EngineCore）合計 74.6%，也就是 5.97 顆，幾乎正好等於 limit 6。** 這和 §3 的 throttling 是同一件事：pod 一直頂在配額上。旁邊閒著 1.93 顆，它也用不到。
+
+### 5.3 Flame graph
+
+![auto 設定的 flame graph（底部）](img/aws/25-flamegraph-auto.png)
+
+怎麼讀：
+
+- **橫軸**是樣本占比，越寬代表花越多時間；左右順序只是字母排序，沒有時間意義。
+- **縱軸**是呼叫堆疊，下面呼叫上面。
+- 最底下一層是程序名稱：左邊 `VLLM::EngineCor`（排程器，12.4%）、中間 `VLLM::Worker`（推論計算，62.2%）、右邊 `swapper`（閒置，24.1%）。
+- Worker 裡最寬的是 `[perf-123617.map]`（JIT 機器碼）；右邊那塊橘色的 `kmp_flag_64<false,true>::wait` 就是 OMP 空轉。
+- EngineCore 左上那疊一路往上是 `cfunction_vectorcall` → `__sched_yield` → 進核心的 `do_sched_yield`。
+
+原始互動版 SVG 在 `bench/perf/results/flamegraph-auto-20261203.svg`，用瀏覽器開可以點擊放大、搜尋函式。
+
+### 5.4 硬體計數器（`perf stat -a`，60 秒）
+
+| 指標 | 數值 | 換算 |
+|---|---|---|
+| task-clock | 480,035 ms | 60 秒 × 8 顆，整台都算進來 |
+| cycles | 1.337 × 10¹² | 每秒 2.23 × 10¹⁰；以 3.7 GHz 估約 6 顆在跑，和 §5.2 的 74.6% 吻合 |
+| instructions | 1.577 × 10¹² | — |
+| **IPC** | **1.18** | instructions ÷ cycles |
+| cache-misses | 4.83 × 10⁹ | 每千條指令約 3.1 次（MPKI） |
+| context-switches | 329,817 | 每秒約 5,500 次 |
+| cpu-migrations | 9,824 | 每秒約 160 次 |
+
+IPC 1.18 不算高，但這是整台平均，裡面有 18% 的時間在空轉（空轉迴圈用 `pause` 指令，IPC 本來就低），所以**不能直接拿來判斷 GEMM 是受限於計算還是記憶體頻寬**。要回答這題，要把空轉拿掉以後只量 Worker 的計算執行緒，或用 AMD uProf 看各函式的 IPC 和 L3 miss（§10）。
+
+### 5.5 解讀：throttling 從函式層級看長什麼樣
+
+把「OMP 空轉」和「`sched_yield` 忙等」加起來：11.5% + 6.9% ≈ **18% 的整台 CPU，約 1.44 顆，等於 pod 配額的 24% 拿去「等」而不是「算」**。
+
+**1. OMP 空轉（11.5%）**
+- 這個 vLLM image 用的是 Intel 的 OpenMP 執行時（`libiomp5`）。執行緒做完手上的工作後，不會馬上睡覺，而是先原地空轉一段時間（`KMP_BLOCKTIME`，預設 200 ms），等下一批工作。
+- 在一般機器上這是好事：省下喚醒執行緒的延遲。
+- 但在有 CFS quota 的容器裡，**空轉也算在 CPU 用量裡**。7 條執行緒一起空轉，就把每 100 ms 600 ms 的額度燒掉，然後整個 pod 被暫停。暫停之後執行緒進度不一，在 barrier 等得更久、空轉得更多，形成惡性循環。
+- 這補上了 §3.3 根因分析缺的那一塊：之前只證明「執行緒數 7 > limit 6」，現在看得到多出來的 CPU 時間實際上在做什麼。
+
+**2. `sched_yield` 忙等（6.9%）**
+- EngineCore 的堆疊是 `builtin_next` → `gen_iternext` → `os.sched_yield()` 和 `time.monotonic()`，是一個 Python 迴圈在反覆讓出 CPU、看時間。
+- 看起來是 vLLM 程序之間用共享記憶體傳訊息時的忙等迴圈（推測，還沒用 py-spy 確認到 Python 函式）。
+- `sched_yield` 只是把 CPU 讓給同一顆核上的其他執行緒；沒人要用時會立刻回來繼續轉，**一樣在燒 quota**。
+
+**3. 為什麼 CPU Manager static 有效（§4）**
+- static + Guaranteed 讓 vLLM 只看到 6 顆核，自己切成 5 條推論執行緒 + 1 顆給 API server 和排程器。
+- 執行緒數不再超過配額，空轉的執行緒少了一條，排程器的忙等也不會跟推論執行緒搶同一批核。
+- throttling 從 98.5% 降到 35.7%，和這裡看到的「等待」占比方向一致。不過這次 profile 只量了 auto，**static 的 profile 還沒量**，要量了才能直接比較兩邊的空轉比例（§10）。
+
+**4. 兩個次要觀察**
+- **elementwise 走 AVX2**：`where`、`fill`、`copy`、`mul`、`argmax` 這些 ATen kernel 的符號都是 `at::native::AVX2::...`，但 EPYC 9R14（Zen 4）支援 AVX-512，同一份 profile 裡 `Sleef_finz_expf16_u10avx512f` 就有用到 AVX-512。可以用 `torch.backends.cpu.get_cpu_capability()` 確認 PyTorch 選了哪一級。這部分只占約 7%，就算換成 AVX-512 影響也有限。
+- **JIT 程式碼沒有符號**：占比最大的 34.5% 是執行期產生的機器碼，最可能是 oneDNN 的 brgemm GEMM kernel（同一份堆疊裡有 `dnnl::impl::cpu::x64::matmul::brgemm_matmul_t`）。設定 `ONEDNN_JIT_PROFILE=1` 讓 oneDNN 寫出 `/tmp/perf-<pid>.map` 才能解析；但容器有自己的 PID namespace，節點上的 perf 找不到容器裡的檔案，要把 map 檔以節點上的 PID 命名複製出來。
+
+### 5.6 量測的限制
+
+- 只量了 30 秒、一個設定（auto）。
+- `perf record -a` 也會量到 perf 自己和其他系統程序，但合計只有 1.2%。
+- 百分比是取樣估計：23,760 個樣本下，10% 左右的項目標準差約 0.2 個百分點（二項分布）。
+- 「排程器忙等是共享記憶體佇列」是根據堆疊形狀推測，還沒有對到 Python 原始碼。
+
+---
+
+## 6. 跟 GCP 比
 
 | 環境 | 機型 | c=8 tok/s | p50 (s) |
 |---|---|---|---|
@@ -318,7 +427,7 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 
 ---
 
-## 6. CCX（L3 拓撲）實驗：這個機型做不了
+## 7. CCX（L3 拓撲）實驗：這個機型做不了
 
 - 原本的設計：同樣 4 條執行緒，放在同一個 CCX 和分散到兩個 CCX，比較 L3 命中率對推論速度的影響。
 - §1.1 的拓撲顯示 m7a.2xlarge 的 8 個 vCPU 全在同一個 CCX，`experiments-ccx.sh` 偵測到只有一組 L3，就直接結束。
@@ -326,9 +435,9 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 
 ---
 
-## 7. 成本
+## 8. 成本
 
-### 7.1 每百萬 token
+### 8.1 每百萬 token
 
 dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
@@ -351,7 +460,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 ---
 
-## 8. 學到的
+## 9. 學到的
 
 1. **「limit 和執行緒數要對齊」**
    - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
@@ -375,10 +484,14 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 ---
 
-## 9. 還沒做的
+## 10. 還沒做的
 
 - [x] CPU Manager static vs none（§4）。
-- [ ] 用 AMD uProf / `perf` 做 profiling：看 vLLM 的熱點函式、IPC、cache miss，確認瓶頸是計算還是記憶體頻寬。
+- [x] 用 `perf` 做 profiling（§5，auto 設定）。
+- [ ] 同樣的 profiling 再跑一次 static + Guaranteed，直接比較兩邊的空轉比例。
+- [ ] `KMP_BLOCKTIME=0`（或 1）：讓 OMP 執行緒等不到工作就睡覺，看 auto 設定下的 throttling 和吞吐量會怎麼變。
+- [ ] 用 AMD uProf 只量 Worker 執行緒的 IPC、L3 miss，判斷 GEMM 是受限於計算還是記憶體頻寬。
+- [ ] `ONEDNN_JIT_PROFILE=1` 解析 JIT 符號；用 py-spy 確認 EngineCore 的忙等迴圈在哪個 Python 函式。
 - [ ] CCX 實驗：需要 m7a.4xlarge 以上（等 Spot 配額）。
 - [ ] 干擾負載實驗加強：把它的 requests 拉到 4 CPU，驗證 policy none 下的干擾。
 - [ ] Burstable 下試 `VLLM_CPU_OMP_THREADS_BIND=0-4`，對照 static 的「5+1」是不是同樣效果。

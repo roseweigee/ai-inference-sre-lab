@@ -31,13 +31,35 @@
       ansible.builtin.command: /opt/perf/perf-stat.sh {{ duration }} {{ out_dir }}
       changed_when: false
 
+    - name: Sampled call stacks and a flame graph (works without hardware counters)
+      ansible.builtin.command: /opt/perf/perf-record.sh {{ record_seconds | default(30) }} {{ out_dir }}
+      changed_when: false
+
     - name: AMD uProf (only if installed — see bench/perf/UPROF.md)
       ansible.builtin.command: /opt/perf/uprof-collect.sh {{ duration }} {{ out_dir }}
       changed_when: false
       failed_when: false
 
+    - name: Pack results (builtin modules only, no rsync needed on either side)
+      ansible.builtin.command: tar czf /tmp/perf-out.tgz -C {{ out_dir }} .
+      changed_when: true
+
     - name: Fetch results
-      ansible.posix.synchronize:
-        mode: pull
-        src: "{{ out_dir }}/"
+      ansible.builtin.fetch:
+        src: /tmp/perf-out.tgz
+        dest: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}.tgz"
+        flat: true
+
+    - name: Local results directory
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}"
+        state: directory
+      delegate_to: localhost
+      become: false
+
+    - name: Unpack on this machine
+      ansible.builtin.unarchive:
+        src: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}.tgz"
         dest: "{{ playbook_dir }}/../../bench/perf/out/{{ inventory_hostname }}/"
+      delegate_to: localhost
+      become: false

@@ -931,7 +931,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 每小時 = 0.29946（server）+ 0.2447（agent Spot）+ 2 × 0.0216（NGINX）= 0.5874 USD
 ```
 
-每百萬 token 的成本，以及 CPU 調校前後的差異，見 [AMD-EPYC-CPU-TUNING.zh-TW.md](AMD-EPYC-CPU-TUNING.zh-TW.md) §7。
+每百萬 token 的成本、Spot 與使用率的影響、成本防護的設計，見 [FINOPS.zh-TW.md](FINOPS.zh-TW.md)。
 
 ### 4.3 為什麼一定要 destroy
 

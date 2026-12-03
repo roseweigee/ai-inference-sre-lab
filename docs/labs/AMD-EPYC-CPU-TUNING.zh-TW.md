@@ -13,7 +13,7 @@
 
 相關文件：
 - CPU pinning 理論：[CPU-PINNING.zh-TW.md](CPU-PINNING.zh-TW.md)
-- 成本計算方法：[FINOPS.zh-TW.md](FINOPS.zh-TW.md)
+- 成本實測（Spot、使用率、成本防護）：[FINOPS.zh-TW.md](FINOPS.zh-TW.md)
 
 ---
 

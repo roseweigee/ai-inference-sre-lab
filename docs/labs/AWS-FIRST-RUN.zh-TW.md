@@ -16,7 +16,10 @@
 
 從一個全新的 AWS 帳號開始，用 Terraform 建出網路、k3s 叢集和 NGINX 前端，再用 Ansible 把原本跑在 GCP 的整套 stack 原封不動部署上去（Vault、KServe、vLLM、監控）。結果是 vLLM 可以從公網經 NGINX 呼叫。
 
-接著做基準測試時發現 CPU throttling 高達約 90%。追到根因：vLLM 自動綁了 7 條 OpenMP 執行緒，但 CPU limit 只有 6。改成綁 6 條之後，c=8 的吞吐量從 **150.65 → 179.01 tok/s（+19%）**，p95 從 7.048 s 降到 5.967 s。
+接著做基準測試時發現 CPU throttling 高達約 90%。追到根因：vLLM 自動綁了 7 條 OpenMP 執行緒，但 CPU limit 只有 6。
+
+- **上午（應用層修正）**：改成綁 6 條，c=8 吞吐量 150.65 → 179.01 tok/s。但下午在壓測期間精確量測，發現這個設定**還是有 79–89% 的週期被 throttle**，治標不治本（§4.4）。
+- **下午（kubelet 層修正）**：開 CPU Manager static policy + Guaranteed QoS，vLLM 拿到 6 顆獨佔核，自己算出「5 條推論執行緒 + 1 顆給 API server」。throttling 降到 **28%**，吞吐量 **212.15 tok/s**。比同一時段的 Burstable 設定高 **31%**，p50 延遲少 24%，也比 GCP 的 180.52 高 17.5%（§5.4）。
 
 這次的性質是 **Replatform**（換平台、同一套應用與部署工具），不是資料搬遷。資料搬遷（Velero 備份還原）是下一步。
 
@@ -43,6 +46,9 @@
 | 約 12:45 | 修正後第一次跑 | 165.16 tok/s |
 | — | 第二次跑 | **179.01 tok/s** |
 | 12:53 | 經 NGINX 跑 160 個請求 | 160 個全錯：self-signed TLS（見 §3.11） |
+| 14:36 | `make cpu-topology` | 8 核共用一塊 L3：只有一個 CCX（§5.1） |
+| 14:36–14:44 | CPU Manager 實驗前兩次嘗試 | agent 沒有 `/etc/rancher/k3s`、webhook 沒有 endpoint（§5.2、§5.3） |
+| 14:49–15:03 | CPU Manager 實驗 A→D | static + Guaranteed：**212.15 tok/s**（§5.4） |
 
 Grafana 和 vLLM log 是 UTC，所以截圖上的 04:xx 就是台灣的 12:xx。
 
@@ -945,17 +951,21 @@ kubectl -n llm patch isvc vllm-cpu --type=json -p='[
 
 | | 修正前（auto，7 條執行緒） | 修正後（bind 0-5，6 條執行緒） |
 |---|---|---|
-| CPU Throttling | 壓測期間整段 **90% 以上** | 峰值約 **25%** |
+| CPU Throttling（圖上） | 壓測期間整段 **90% 以上** | 峰值約 **25%** |
 | CPU Usage | 爬到貼著 limit 6 | 約 0.9 |
 | 壓測長度 | c=1→2→4→8 連跑約 10 分鐘 | 兩輪 c=8，每輪約半分鐘 |
 
 讀圖要注意：
 
-- **Throttling 是比例**（被暫停的週期 ÷ 總週期），壓測長短對它影響比較小，所以這一列可以直接比：從 90% 以上降到 25% 左右。
-- **CPU Usage 不能直接比**：修正後的壓測很短，被 5 分鐘的 rate 視窗跟閒置時間平均掉了，0.9 不代表 vLLM 只用了 0.9 核（§3.10）。
-- 修正後的精確值用 `cpu.stat` 差值算是 31.6%，而且這個視窗包含閒置時間（下面會說明）。
+> **更正（下午實測後補上）**：右圖的 25% 是假象，不能拿來證明 throttling 解決了。
+>
+> - 修正後的壓測只有半分鐘，Grafana 的 5 分鐘 rate 視窗把它和前後的閒置時間平均在一起，所以 throttling 和 CPU 用量（0.9 核）都被大幅稀釋。
+> - 下午的腳本只在壓測期間取 `cpu.stat` 差值。**同樣的 bind 0-5 設定，壓測期間的 throttling 是 79–89%**（§5.4 的 A、B）。
+> - 所以上午的修正是對的方向（執行緒數不該超過 limit），但只綁 6 條還不夠：API server、tokenizer 這些程序也在同一個 container 裡搶這 6 核的配額。
+>
+> 這張圖留在這裡，是當作「短壓測不要看 Grafana rate」的實例。
 
-修正前，CPU 用量一直貼著 limit，九成的 CFS 週期都被暫停。修正後執行緒數等於 limit，大部分週期內做得完，不再被卡住。
+修正前的左圖是可信的：那次壓測連跑約 10 分鐘，rate 視窗內幾乎都是負載，CPU 用量一直貼著 limit，九成的 CFS 週期被暫停。
 
 **為什麼第一次比較慢**：重啟後的暖機效應。
 
@@ -963,20 +973,22 @@ kubectl -n llm patch isvc vllm-cpu --type=json -p='[
 - 第一次 p95 7.398 s 甚至比修正前還高，就是被前幾個冷請求拉高的。
 - 所以 `bench/lib.sh` 現在每次量測前都先跑 16 個請求暖機，結果丟掉不算。
 
-**修正後還有沒有 throttling**：有，但少很多。
+**修正後還有沒有 throttling**：有，而且比當時以為的多。
 
-- 用 `cpu.stat` 前後差值：(1309 − 560) / (7051 − 4679) = 749 / 2372 = **31.6%**。
-- 這個視窗包含閒置時間，而且 API server 程序（tokenize、HTTP）也在同一個 container 裡和 6 條 OMP 執行緒搶那 6 核配額。
-- 下一步可以試 `0-4`（留 1 核給 API server）或把 limit 提到 7。
+- 上午手動取 `cpu.stat` 差值：(1309 − 560) / (7051 − 4679) = 749 / 2372 = 31.6%。但這兩次取值之間有大段閒置時間，閒置時 throttle 次數幾乎為零，把比例拉低了。
+- 下午只在壓測期間取差值，同樣設定是 **79–89%**（§5.4）。
+- 原因：API server 程序（HTTP、tokenize）也在同一個 container 裡，和 6 條 OMP 執行緒一起搶 6 核的配額。
+- 也就是說，**上午 150.65 → 179.01 的進步有一部分是量測誤差**：下午同樣設定只跑出 162.23（§5.4 的 A），同設定跑兩次就差了約 10%。
 
 ### 4.5 跟 GCP 比
 
 | 環境 | 機型 | c=8 tok/s | p50 (s) |
 |---|---|---|---|
 | GCP（之前） | C3D（AMD Genoa） | 180.52 | 5.653 |
-| AWS（修正後） | m7a.2xlarge（AMD Genoa） | 179.01 | 5.690 |
+| AWS（上午，bind 0-5） | m7a.2xlarge（AMD Genoa） | 179.01 | 5.690 |
+| AWS（下午，static + Guaranteed） | m7a.2xlarge（AMD Genoa） | **212.15** | **4.818** |
 
-修正之後兩邊幾乎一樣（差 0.8%）。**同一套 manifest 換雲端，效能可以重現**，前提是 CPU 設定要和節點對齊。
+上午修正後和 GCP 差不多（差 0.8%）。下午改用 CPU Manager 後，比 GCP 高 17.5%。**同一套 manifest 換雲端效能可以重現，前提是 CPU 設定要和節點對齊。**
 
 ---
 
@@ -1006,7 +1018,7 @@ make cpu-topology                 # 先看 L3 分組，存到 bench/results/topo
 make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會直接說明並結束
 ```
 
-狀態：腳本已完成，實驗進行中，結果會補在這一節（只放實際量到的數字）。
+結果在 §5.4。
 
 ### 5.1 拓撲：m7a.2xlarge 只有一個 CCX（14:36 實測）
 
@@ -1041,6 +1053,64 @@ CPUs sharing an L3:  0-7
   - 在它 Ready 之前，webhook Service 背後沒有 pod。API server 叫不到 webhook，就直接拒絕寫入。
 - **修法**：`bench/lib.sh` 加 `wait_platform`。切完 policy 後先等 cert-manager 和 kserve 的 Deployment 都 Available，再確認 webhook Service 真的有 endpoint，才繼續。
 - **學到**：drain 一個節點影響的不只是應用，還有跑在上面的控制器和 webhook。那段時間叢集會「讀得到、寫不進去」。正式環境的做法是讓控制面元件跑多副本加 PodDisruptionBudget，或固定放在不會被 drain 的節點上。
+
+### 5.4 CPU Manager 結果（14:49–15:03 實測）
+
+設定：c=8、每個案例 80 個請求、先暖機 16 個請求不算。壓測工具是跑在 k3s-server 上的 Job，不經過筆電網路。throttled 是**只在壓測期間**取 `cpu.stat` 差值算出來的。
+
+| 案例 | Policy | QoS | 實際 cpuset | OMP 執行緒 | 鄰居 | tok/s | p50 (s) | p95 (s) | throttled |
+|---|---|---|---|---|---|---|---|---|---|
+| A | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 安靜 | 162.23 | 6.367 | 6.484 | 89.0% |
+| B | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 吵 | 172.20 | 5.972 | 6.049 | 79.2% |
+| C | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 吵 | 208.94 | 4.881 | 5.060 | 29.3% |
+| D | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 安靜 | **212.15** | **4.818** | **4.881** | **28.2%** |
+
+80 個請求全部成功，4 個案例都沒有錯誤。
+
+![A、B：policy none](img/aws/21-cpumanager-A-B.png)
+![C、D：policy static](img/aws/22-cpumanager-C-D.png)
+
+每個案例下面那行是腳本記錄的狀態：`標籤|設定|QoS|Cpus_allowed_list|OMP 核心|throttled 比例`。
+
+**結果 1：static + Guaranteed 大勝。**
+
+- D 對 A：吞吐量 **+30.8%**，p50 **−24.3%**，p95 **−24.7%**。
+- C 對 B（都有吵鄰居）：吞吐量 +21.3%。
+- throttling 從 79–89% 降到 28–29%。
+
+**為什麼**：關鍵在 cpuset 改變了 vLLM「看到」的 CPU 數量。
+
+1. policy none 時，pod 的 `Cpus_allowed_list` 是 **0-7**，vLLM 以為自己有 8 顆核可用。我們手動綁了 6 條 OMP 執行緒，但 API server 程序還要用 CPU，總需求超過 limit 6，每個 CFS 週期都被暫停。
+2. static policy 時，kubelet 給 Guaranteed pod **獨佔的 1-6**（CPU 0 是 `reserved-cpus`，留給系統和 k3s）。vLLM 的 auto 模式看到只有 6 顆，自己切成「**5 條 OMP 推論執行緒（1–5）+ 1 顆（6）給 API server**」。總需求剛好塞進配額，throttling 大幅下降。
+3. 獨佔核也代表其他 pod 不會被排到 1-6，OMP 執行緒不會被搬來搬去，L1/L2 cache 比較熱。
+
+**結果 2：吵鄰居在這兩種設定下都沒造成明顯影響。**
+
+- C 對 D 只差 1.5%，符合「獨佔核不受鄰居影響」的預期。
+- 但 **B 也沒有比 A 慢，反而快了 6%**，這跟預期（B 會慢很多）不符。原因：
+  - 鄰居 `stress-ng` 開 6 個 worker，但 `requests` 只有 **100m**。vLLM 的 requests 是 4 CPU。
+  - CPU 不夠分時，Linux CFS 按 `cpu.weight`（由 requests 換算）分配，比例大約 4000 : 100，vLLM 幾乎拿到它要的全部 CPU。
+  - 所以在 policy none 下，**requests 已經在保護 vLLM**。真正拖慢它的是自己的 limit 造成的 throttling，不是鄰居。
+  - B 比 A 快的 6% 落在量測誤差內：上午同樣是 A 的設定跑出 179.01，下午只有 162.23。
+- **要讓吵鄰居真的影響 policy none 的 pod**，鄰居的 requests 要接近對方（例如也是 4 CPU）。這是下一輪可以補的實驗。
+
+**結果 3：CPU 0 的保留是有作用的。** D 的 cpuset 是 1-6 而不是 0-5，表示 `reserved-cpus=0` 生效，系統程序、kubelet、kube-proxy 和網路中斷不會跟推論執行緒搶同一顆核。
+
+**代價**：
+
+- Guaranteed 要求 requests = limits，這 6 顆核就算閒置也不能給別人用，節點的裝箱密度下降。
+- 切換 policy 要 drain 節點，而且要刪掉 kubelet 的 `cpu_manager_state`，所以只適合在節點建立時就決定好，不適合線上頻繁切換。
+- 適合：延遲敏感、CPU 密集、長時間佔用的工作負載，像推論服務。不適合：大量小型、突發性的服務。
+
+**每百萬 token 成本**（同 §6.2 的配置，每小時 US$0.5874）：
+
+| 設定 | tok/s | 每 1M token |
+|---|---|---|
+| 上午：auto 綁核 | 150.65 | 約 US$1.08 |
+| 下午 A：Burstable + bind 0-5 | 162.23 | 約 US$1.01 |
+| 下午 D：static + Guaranteed | 212.15 | **約 US$0.77** |
+
+同樣的機器、同樣的錢，只改 kubelet 的 CPU 分配方式，每百萬 token 便宜約 24%。
 
 ---
 
@@ -1103,35 +1173,39 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 1. **「limit 和執行緒數要對齊」**
    - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
    - 平行運算要等最慢的那條，所以損失被放大。
-   - 實測修正後 +19% 吞吐、p95 −15%。
-   - 偵測方法：`cpu.stat` 的 `nr_throttled/nr_periods`，加上應用自己印出的綁核資訊。
-2. **新帳號限制要做成開關**：ELB、cost allocation tag、anomaly monitor、配額都是帳號狀態，不是 code 的錯。用變數控制，同一份模組才能在所有帳號跑。
-3. **Terraform 的 plan-time vs apply-time**：`count`/`for_each` 不能依賴 apply 後才知道的值。
-4. **IAM 許可範圍 ≠ 許可政策**：有效權限是交集。
-5. **量測紀律**：
+   - 應用層手動綁核只解決一半；**CPU Manager static + Guaranteed** 讓應用看到正確的 CPU 數量，才真正解決：throttling 89% → 28%，吞吐量 +31%。
+   - 偵測方法：`cpu.stat` 的 `nr_throttled/nr_periods`（只取壓測期間），加上 `/proc/self/status` 的 `Cpus_allowed_list` 和應用印出的綁核資訊。
+2. **requests 和 limits 的作用不一樣**：requests 決定 CPU 不夠分時的權重（保護你不被鄰居搶），limits 決定你最多能用多少（用太多會被 throttle）。這次真正傷效能的是自己的 limit，不是鄰居。
+3. **新帳號限制要做成開關**：ELB、cost allocation tag、anomaly monitor、配額都是帳號狀態，不是 code 的錯。用變數控制，同一份模組才能在所有帳號跑。
+4. **Terraform 的 plan-time vs apply-time**：`count`/`for_each` 不能依賴 apply 後才知道的值。
+5. **IAM 許可範圍 ≠ 許可政策**：有效權限是交集。
+6. **量測紀律**：
    - 暖機要丟掉。
-   - 短測不要信 Grafana 的 rate，用計數器差值。
+   - 短測不要信 Grafana 的 rate，用計數器差值，而且只取負載期間（上午的 31.6% 和 Grafana 的 25% 都因為混入閒置時間而偏低）。
    - 壓測工具放在叢集內，排除網路抖動。
    - 同一條件跑兩次以上。
-6. **容量不足時 rolling update 會死結**：留 headroom 或用 Recreate。
-7. **這是 Replatform 不是 Migration**：應用和部署工具不變，只換底層平台。真正的遷移還要搬狀態（Vault 資料、PV），下一步用 Velero 做。
+7. **容量不足時 rolling update 會死結**：留 headroom 或用 Recreate。
+8. **drain 會帶走控制面元件**：KServe controller 被趕走時 webhook 沒有 endpoint，叢集「讀得到、寫不進去」。
+9. **這是 Replatform 不是 Migration**：應用和部署工具不變，只換底層平台。真正的遷移還要搬狀態（Vault 資料、PV），下一步用 Velero 做。
 
 一分鐘摘要（STAR）：
 
 > **S**：把一套原本跑在 GCP 的 LLM 推論 lab 用 Terraform 搬到 AWS，基準測試發現吞吐量比 GCP 低約 17%。
 > **T**：找出原因並修正，要能用數據證明。
-> **A**：Grafana 顯示 CPU throttling 約 90%。看 cgroup `cpu.stat` 確認是 CFS quota。再看 vLLM log，發現它自動開了 7 條 OpenMP 執行緒，但 container limit 是 6。把綁核改成 6 條，並在量測腳本加暖機、改用計數器差值。
-> **R**：吞吐量從 150.65 提升到 179.01 tok/s（+19%），p95 從 7.05 降到 5.97 秒，和 GCP 的 180.52 只差 0.8%。每百萬 token 成本約 US$0.91。
+> **A**：Grafana 顯示 CPU throttling 約 90%。看 cgroup `cpu.stat` 確認是 CFS quota。再看 vLLM log，發現它自動開了 7 條 OpenMP 執行緒，但 container limit 是 6。先在應用層把綁核改成 6 條，但只在負載期間量測後發現 throttling 仍有 79–89%。根本原因是 pod 看得到整台 8 顆核，算錯了自己能用多少。改開 kubelet CPU Manager static policy + Guaranteed QoS，讓 pod 拿到 6 顆獨佔核。量測腳本也改成：叢集內壓測、暖機不算、只取負載期間的計數器差值。
+> **R**：吞吐量從同時段 Burstable 的 162.23 提升到 212.15 tok/s（+31%），p50 從 6.37 降到 4.82 秒，throttling 從 89% 降到 28%，比 GCP 的 180.52 高 17.5%。每百萬 token 成本從約 US$1.01 降到 US$0.77。
 
 ---
 
 ## 9. 還沒做的
 
-- [ ] AMD 實驗（§5）：跑完填表。
+- [x] CPU Manager 實驗（§5.4）。
+- [ ] CCX 實驗：需要 m7a.4xlarge 以上（等 Spot 配額）。
+- [ ] 吵鄰居實驗加強：鄰居 requests 拉到 4 CPU，驗證 policy none 下的干擾。
 - [ ] 開 ELB Support case，通過後 `create_load_balancer = true`，NGINX 前面掛 NLB。
 - [ ] 隔天開 `activate_cost_allocation_tags = true`。
 - [ ] 設好 GitHub secrets，讓 CI 真的跑 plan。
 - [ ] 升級 Node 20 的 actions。
-- [ ] 試 `VLLM_CPU_OMP_THREADS_BIND=0-4` 或 limit 7。
+- [ ] Burstable 下試 `VLLM_CPU_OMP_THREADS_BIND=0-4`，對照 static 的「5+1」是不是同樣效果。
 - [ ] Velero 從 GCP 搬到 AWS（Vault 先改成持久化）。
 - [ ] **`make aws-destroy`**。

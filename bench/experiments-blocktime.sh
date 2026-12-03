@@ -21,6 +21,13 @@
 #   C   patched file, VLLM_KMP_BLOCKTIME=1: the value vLLM's comment suggests for debugging
 #   A2  patched file, variable unset (= 5): checks that the patch itself changes nothing, and catches drift
 #
+# How the value is verified: /proc/<pid>/environ is NOT reliable here. It shows the environment block a
+# process was exec'd with; a worker created by fork() inherits its parent's in-memory os.environ (where vLLM
+# put the value) but /proc still shows the parent's original block (17:13 and 17:20: only OMP_NUM_THREADS).
+# Instead every phase sets KMP_SETTINGS=1, which makes the Intel OpenMP runtime print the settings it actually
+# uses ("KMP_BLOCKTIME='0'") to stderr when it initialises, i.e. into the pod log. The API server and the
+# EngineCore print their own block too (default 200 ms), so the check looks for the expected value among them.
+#
 # Usage:  ./bench/experiments-blocktime.sh                      # B C A2 (A already measured), 400 requests each
 #         PHASES="A B C A2" ./bench/experiments-blocktime.sh    # all four
 #         REQS=800 ./bench/experiments-blocktime.sh             # longer runs
@@ -37,13 +44,9 @@ META=bench/results/blocktime-meta.csv
 CM=vllm-omp-patch
 PATCHED=/tmp/ompmultiprocessing.py
 
-worker_env() {  # the OpenMP settings the VLLM::Worker process actually started with
-  # shellcheck disable=SC2016  # expanded inside the pod, not here
-  kubectl -n "$NS" exec "$(pod_name)" -- sh -c '
-    for d in /proc/[0-9]*; do
-      [ "$(cat $d/comm 2>/dev/null)" = "VLLM::Worker" ] || continue
-      tr "\0" "\n" < $d/environ | grep -E "^KMP_BLOCKTIME|^OMP_NUM_THREADS" | sort | tr "\n" " "
-    done'
+omp_blocktimes() {  # KMP_BLOCKTIME values the OpenMP runtimes in the pod report (needs KMP_SETTINGS=1)
+  kubectl -n "$NS" logs "$(pod_name)" 2>/dev/null \
+    | grep -oE "KMP_BLOCKTIME='?[0-9]+" | sed "s/.*=//; s/'//" | sort -un | tr '\n' ' '
 }
 
 src_path() {  # where vllm/utils/ompmultiprocessing.py lives in the image
@@ -83,7 +86,9 @@ o["metadata"].pop("managedFields", None)
 pred = o["spec"]["predictor"]
 c = pred["containers"][0]
 # env: drop our own variables, then add back what this phase wants
-c["env"] = [e for e in c.get("env", []) if e.get("name") not in ("KMP_BLOCKTIME", "VLLM_KMP_BLOCKTIME")]
+c["env"] = [e for e in c.get("env", []) if e.get("name") not in ("KMP_BLOCKTIME", "VLLM_KMP_BLOCKTIME", "KMP_SETTINGS")]
+if mount == "yes":
+    c["env"].append({"name": "KMP_SETTINGS", "value": "1"})   # OpenMP prints its effective settings to the log
 if value:
     c["env"].append({"name": "VLLM_KMP_BLOCKTIME", "value": value})
 vols = [v for v in pred.get("volumes", []) if v.get("name") != cm]
@@ -109,13 +114,15 @@ phase() {  # label mount value expected_blocktime
   log "=== phase $label: patched file ${mount}, VLLM_KMP_BLOCKTIME=${value:-unset} (expect worker KMP_BLOCKTIME=$want)"
   set_isvc "$mount" "$value"
   wait_rollout
-  seen=$(worker_env)
-  log "VLLM::Worker sees: $seen"
-  if ! grep -q "KMP_BLOCKTIME=$want " <<<"$seen "; then
-    log "worker does not have KMP_BLOCKTIME=$want. Stopping: this phase would measure the wrong thing."
+  run_load "check-$label" "$CONC" 8 - >/dev/null      # make sure the worker has run OpenMP code
+  seen=$(omp_blocktimes)
+  log "OpenMP runtimes in the pod report KMP_BLOCKTIME: ${seen:-nothing}"
+  if ! grep -qw "$want" <<<"$seen"; then
+    log "no runtime reports KMP_BLOCKTIME=$want. Stopping: this phase would measure the wrong thing."
+    kubectl -n "$NS" logs "$(pod_name)" | grep -iE "KMP_|OMP:" | head -30
     exit 1
   fi
-  measure "blocktime-$label" "$CONC" "$REQS" "$OUT" "$META" "static,guaranteed6,auto,$seen"
+  measure "blocktime-$label" "$CONC" "$REQS" "$OUT" "$META" "static,guaranteed6,auto,blocktimes=${seen// /;}"
 }
 
 log "vLLM now: $(cpuset_info)   (qos|cpus_allowed|omp cores)"

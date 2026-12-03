@@ -1,0 +1,32 @@
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><style>
+.grid{position:relative;height:520px}
+.m{position:absolute;width:330px;border-radius:14px;background:var(--bg);border:2px solid var(--c);padding:12px 14px}
+.m h3{font-family:"DejaVu Sans Mono",monospace;font-size:17px;color:var(--c);margin-bottom:6px}
+.m div{font-size:14px;color:#374151;line-height:1.5}
+svg{position:absolute;left:0;top:0}
+.lb{font-family:"DejaVu Sans Mono",monospace;font-size:13px;fill:#374151}
+</style></head><body style="--w:1300px">
+<h1>Terraform 模組怎麼接起來（envs/dev/main.tf）</h1>
+<div class="sub">箭頭 = 一個模組的 output 變成另一個模組的 input。Terraform 依這些引用自動決定建立順序。</div>
+<div class="grid">
+<svg width="1220" height="520"><defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/></marker></defs>
+<g stroke="#6b7280" stroke-width="2.5" fill="none" marker-end="url(#a)">
+<path d="M345,70 C470,70 470,70 560,70"/>
+<path d="M175,140 L175,318 L556,318"/>
+<path d="M730,140 L730,270"/>
+<path d="M800,270 L800,140"/>
+<path d="M345,455 L700,455 L700,372"/>
+</g>
+<text class="lb" x="372" y="58">vpc_id, subnet_ids</text>
+<text class="lb" x="200" y="306">vpc_id, subnet_ids</text>
+<text class="lb" x="590" y="210">security_group_id</text>
+<text class="lb" x="812" y="210">key_name</text>
+<text class="lb" x="380" y="444">backup_bucket_arn</text>
+</svg>
+<div class="m gr" style="left:15px;top:20px"><h3>module.network</h3><div>VPC 10.20.0.0/16、2 個公有子網路、IGW、路由表、S3 Gateway Endpoint</div></div>
+<div class="m an" style="left:560px;top:20px"><h3>module.ingress (nginx-ha)</h3><div>2 台 t4g.small NGINX、SG；NLB 由 create_load_balancer 開關</div></div>
+<div class="m k8" style="left:560px;top:270px"><h3>module.cluster (k3s-cluster)</h3><div>server（On-Demand + EIP）、agent（Spot）、節點 SG、IAM role、key pair、IMDSv2</div></div>
+<div class="m tf" style="left:15px;top:400px"><h3>module.backups</h3><div>Velero 用 S3：versioning、加密、擋公開存取、dev 保留 30 天</div></div>
+<div class="m ok" style="left:930px;top:400px;width:280px"><h3>module.finops</h3><div>月預算 + email、異常偵測訂閱、成本分攤標籤（獨立，不依賴別人）</div></div>
+</div>
+</body></html>

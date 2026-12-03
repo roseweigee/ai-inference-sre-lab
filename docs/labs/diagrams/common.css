@@ -1,0 +1,6 @@
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Noto Sans CJK TC",sans-serif;background:#fff;color:#1f2937;width:var(--w,1600px);padding:36px 40px}
+h1{font-size:30px;font-weight:700;margin-bottom:6px}
+.sub{font-size:17px;color:#6b7280;margin-bottom:26px}
+code,.mono{font-family:"DejaVu Sans Mono",monospace}
+.tf{--c:#7B42BC;--bg:#F4EEFB}.an{--c:#C9190B;--bg:#FDEEEC}.k8{--c:#326CE5;--bg:#EBF1FD}.ok{--c:#16794C;--bg:#E8F6EF}.gr{--c:#6b7280;--bg:#F3F4F6}

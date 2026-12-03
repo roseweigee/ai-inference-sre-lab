@@ -1,0 +1,36 @@
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><style>
+.wrap{position:relative;display:flex;align-items:center}
+.node{border-radius:14px;background:var(--bg);border:2px solid var(--c);padding:14px 16px;width:250px;flex:none}
+.node h3{font-size:19px;color:var(--c);margin-bottom:6px}
+.node .m{font-family:"DejaVu Sans Mono",monospace;font-size:14px;color:#111827;margin-bottom:6px}
+.node ul{font-size:14.5px;color:#374151;padding-left:18px;line-height:1.5}
+.hop{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 6px;min-width:120px}
+.hop .ln{width:100%;height:3px;background:#9ca3af;position:relative;margin:8px 0}
+.hop .ln:after{content:"";position:absolute;right:-2px;top:-7px;border-left:14px solid #9ca3af;border-top:8px solid transparent;border-bottom:8px solid transparent}
+.hop .p{font-family:"DejaVu Sans Mono",monospace;font-size:14px;font-weight:700}
+.sg{font-size:13px;background:#FEF3C7;border:1.5px solid #D97706;color:#92400E;border-radius:8px;padding:4px 8px;text-align:center;line-height:1.35}
+.vpc{border:2.5px dashed #F59E0B;border-radius:22px;padding:40px 18px 18px;position:relative;display:flex;align-items:center;flex:1}
+.vpc .lbl{position:absolute;top:10px;left:18px;font-weight:700;color:#B45309;font-size:16px}
+.note{margin-top:22px;display:flex;gap:18px}
+.note div{flex:1;background:#F9FAFB;border-radius:12px;padding:12px 16px;font-size:15px;line-height:1.55;color:#374151}
+.note b{color:#111827}
+</style></head><body style="--w:1900px">
+<h1>一個請求怎麼走：curl → vLLM</h1>
+<div class="sub">黃色是每一跳的 Security Group 檢查；虛線框內的轉送全部走 VPC 私網。</div>
+<div class="wrap">
+ <div class="node gr"><h3>Client（我的 Mac）</h3><div class="m">curl -sk https://…/v1/completions</div><ul><li>Header：Bearer &lt;API key&gt;</li></ul></div>
+ <div class="hop" style="flex:none;width:200px"><div class="p">HTTPS 443</div><div class="ln"></div><div class="sg">SG：只允許<br>admin_cidrs</div></div>
+ <div class="vpc"><span class="lbl">VPC 10.20.0.0/16 · ap-northeast-1</span>
+  <div class="node an"><h3>NGINX ×2</h3><div class="m">t4g.small · nginx-1/2</div><ul><li>TLS 終結（self-signed）</li><li>每 IP 10 r/s、burst 20</li><li>失敗自動換下一台 upstream</li><li>log 記 upstream 位址與耗時</li></ul></div>
+  <div class="hop"><div class="p">HTTP :30080</div><div class="ln"></div><div class="sg">SG：30000–32767<br>只收 NGINX SG</div></div>
+  <div class="node k8"><h3>k3s-agent-1</h3><div class="m">NodePort 30080</div><ul><li>kube-proxy（iptables）</li><li>把請求轉到 vLLM pod</li></ul></div>
+  <div class="hop"><div class="p">pod :8080</div><div class="ln"></div><div class="sg" style="background:#EBF1FD;border-color:#326CE5;color:#1E40AF">flannel<br>VXLAN</div></div>
+  <div class="node ok"><h3>vLLM pod</h3><div class="m">Qwen2.5-0.5B · CPU</div><ul><li>檢查 Bearer token</li><li>key 來自 Vault → Secret</li><li>推論、回傳 JSON</li></ul></div>
+ </div>
+</div>
+<div class="note">
+ <div><b>為什麼 SG 用「另一個 SG」當來源：</b>NGINX 換機器、換 IP，規則都不用改。用身分做存取控制，而不是用位址。</div>
+ <div><b>為什麼 NGINX 打私網 IP：</b>流量不出 VPC、不收公網流量費，30080 也完全不對網際網路開放。</div>
+ <div><b>為什麼節點在公有子網路：</b>lab 省掉 NAT Gateway。節點的 22 / 6443 只開給 admin_cidrs；正式環境改私有子網路 + SSM。</div>
+</div>
+</body></html>

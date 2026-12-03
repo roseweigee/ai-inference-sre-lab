@@ -1054,6 +1054,16 @@ CPUs sharing an L3:  0-7
 - **修法**：`bench/lib.sh` 加 `wait_platform`。切完 policy 後先等 cert-manager 和 kserve 的 Deployment 都 Available，再確認 webhook Service 真的有 endpoint，才繼續。
 - **學到**：drain 一個節點影響的不只是應用，還有跑在上面的控制器和 webhook。那段時間叢集會「讀得到、寫不進去」。正式環境的做法是讓控制面元件跑多副本加 PodDisruptionBudget，或固定放在不會被 drain 的節點上。
 
+### 5.3b 還原時腳本認錯「新」pod
+
+- **現象**：實驗結束、套回原本的 isvc 設定後，新 pod 一直 Pending，舊 pod（Guaranteed 6 核）一直 Running，腳本卡著不動。
+- **根因**：
+  - 腳本用「最新建立的 ReplicaSet」判斷哪個是新版。
+  - 但還原用的 pod 樣板和早上的一模一樣，Deployment 會**重用早上那個舊的 ReplicaSet**（把它的副本數調回 1），不會建新的。
+  - 所以「最新建立的」反而是實驗用的 static 版本。腳本以為它是新版，就一直等另一個 pod 消失，死結解除機制也刪錯對象。
+- **修法**：改看 Deployment 的 `deployment.kubernetes.io/revision` annotation，找 revision 相同的 ReplicaSet。這個 annotation 永遠指向 Deployment 目前要滾動到的版本，不管 ReplicaSet 是新建還是重用。
+- **學到**：`kubectl rollout undo` 也是同一個機制，回滾就是「把舊 ReplicaSet 調回來」。判斷版本要看 revision，不能看建立時間。
+
 ### 5.4 CPU Manager 結果（14:49–15:03 實測）
 
 設定：c=8、每個案例 80 個請求、先暖機 16 個請求不算。壓測工具是跑在 k3s-server 上的 Job，不經過筆電網路。throttled 是**只在壓測期間**取 `cpu.stat` 差值算出來的。

@@ -49,13 +49,20 @@ set_bind_and_resources() {  # bind cpu_request cpu_limit mem_request mem_limit
       {\"requests\":{\"cpu\":\"$2\",\"memory\":\"$4\"},\"limits\":{\"cpu\":\"$3\",\"memory\":\"$5\"}}}]" >/dev/null
 }
 
+# The ReplicaSet the Deployment is rolling TO. Not "the newest ReplicaSet": rolling back to an earlier
+# pod template (the restore step) reuses that template's OLD ReplicaSet, so creation time points at the
+# wrong one. The Deployment's revision annotation always matches its current ReplicaSet.
 newest_hash() {
-  kubectl -n "$NS" get rs -l "$SEL" --sort-by=.metadata.creationTimestamp \
-    -o jsonpath='{.items[-1:].metadata.labels.pod-template-hash}'
+  local rev
+  rev=$(kubectl -n "$NS" get deploy "$DEPLOY" -o jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')
+  kubectl -n "$NS" get rs -l "$SEL" -o json | python3 -c '
+import json, sys
+rev = sys.argv[1]
+for rs in json.load(sys.stdin)["items"]:
+    if rs["metadata"].get("annotations", {}).get("deployment.kubernetes.io/revision") == rev:
+        print(rs["metadata"]["labels"]["pod-template-hash"]); break
+' "$rev"
 }
-
-# Wait until the newest ReplicaSet's pod is Ready. If it is Pending while an older pod still runs
-# (not enough CPU for both), delete the older pods so the new one can be scheduled.
 wait_rollout() {
   local deadline=$((SECONDS + ${ROLLOUT_TIMEOUT:-1200})) pending_checks=0 hash
   sleep 5

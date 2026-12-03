@@ -14,59 +14,75 @@
       ansible.builtin.assert:
         that: policy in ['static', 'none']
 
-    - name: Drain
-      ansible.builtin.command: >
-        k3s kubectl drain {{ inventory_hostname }} --ignore-daemonsets --delete-emptydir-data --force --timeout=300s
-      delegate_to: "{{ groups['server'][0] }}"
-      changed_when: true
+    # Everything after the drain runs in a block: if any step fails, `always` still starts the agent
+    # and uncordons it, so a failed run never leaves the node drained with vLLM stuck Pending.
+    - name: Change policy with the node drained
+      block:
+        - name: Drain
+          ansible.builtin.command: >
+            k3s kubectl drain {{ inventory_hostname }} --ignore-daemonsets --delete-emptydir-data --force --timeout=300s
+          delegate_to: "{{ groups['server'][0] }}"
+          changed_when: true
 
-    - name: k3s agent config (read by k3s-agent at start)
-      ansible.builtin.copy:
-        dest: /etc/rancher/k3s/config.yaml
-        mode: "0600"
-        content: |
-          # Managed by ansible/playbooks/cpu-manager.yml
-          kubelet-arg:
-            - "cpu-manager-policy={{ policy }}"
-          {% if policy == 'static' %}
-            - "reserved-cpus={{ reserved_cpus }}"
-            - "topology-manager-policy=best-effort"
-          {% endif %}
+        - name: Config directory (agents installed by the k3s script do not create it)
+          ansible.builtin.file:
+            path: /etc/rancher/k3s
+            state: directory
+            mode: "0755"
 
-    - name: Stop agent
-      ansible.builtin.service:
-        name: k3s-agent
-        state: stopped
+        - name: k3s agent config (read by k3s-agent at start)
+          ansible.builtin.copy:
+            dest: /etc/rancher/k3s/config.yaml
+            mode: "0600"
+            content: |
+              # Managed by ansible/playbooks/cpu-manager.yml
+              kubelet-arg:
+                - "cpu-manager-policy={{ policy }}"
+              {% if policy == 'static' %}
+                - "reserved-cpus={{ reserved_cpus }}"
+                - "topology-manager-policy=best-effort"
+              {% endif %}
 
-    - name: Remove old CPU manager state (kubelet refuses to start if the policy changed)
-      ansible.builtin.file:
-        path: /var/lib/kubelet/cpu_manager_state
-        state: absent
+        - name: Stop agent
+          ansible.builtin.service:
+            name: k3s-agent
+            state: stopped
 
-    - name: Start agent
-      ansible.builtin.service:
-        name: k3s-agent
-        state: started
+        - name: Remove old CPU manager state (kubelet refuses to start if the policy changed)
+          ansible.builtin.file:
+            path: /var/lib/kubelet/cpu_manager_state
+            state: absent
 
-    - name: Wait for Ready
-      ansible.builtin.command: k3s kubectl get node {{ inventory_hostname }} --no-headers
-      delegate_to: "{{ groups['server'][0] }}"
-      register: node
-      until: "' Ready' in node.stdout"
-      retries: 30
-      delay: 10
-      changed_when: false
+        - name: Start agent
+          ansible.builtin.service:
+            name: k3s-agent
+            state: started
 
-    - name: Uncordon
-      ansible.builtin.command: k3s kubectl uncordon {{ inventory_hostname }}
-      delegate_to: "{{ groups['server'][0] }}"
-      changed_when: true
+        - name: Wait for Ready
+          ansible.builtin.command: k3s kubectl get node {{ inventory_hostname }} --no-headers
+          delegate_to: "{{ groups['server'][0] }}"
+          register: node
+          until: "' Ready' in node.stdout"
+          retries: 30
+          delay: 10
+          changed_when: false
 
-    - name: Show the policy now in effect
-      ansible.builtin.command: cat /var/lib/kubelet/cpu_manager_state
-      register: state
-      changed_when: false
+        - name: Show the policy now in effect
+          ansible.builtin.command: cat /var/lib/kubelet/cpu_manager_state
+          register: state
+          changed_when: false
 
-    - name: State file
-      ansible.builtin.debug:
-        var: state.stdout
+        - name: State file
+          ansible.builtin.debug:
+            var: state.stdout
+
+      always:
+        - name: Make sure the agent is running
+          ansible.builtin.service:
+            name: k3s-agent
+            state: started
+
+        - name: Uncordon
+          ansible.builtin.command: k3s kubectl uncordon {{ inventory_hostname }}
+          delegate_to: "{{ groups['server'][0] }}"
+          changed_when: true

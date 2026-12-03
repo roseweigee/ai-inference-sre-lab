@@ -376,6 +376,30 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 
 狀態：腳本已完成，實驗進行中，結果會補在這一節（只放實際量到的數字）。
 
+### 5.1 拓撲：m7a.2xlarge 只有一個 CCX（14:36 實測）
+
+```
+Model name:          AMD EPYC 9R14          ← AWS 客製的 Genoa
+Thread(s) per core:  1                      ← m7a 不開 SMT，1 vCPU = 1 實體核
+Core(s) per socket:  8
+L3 cache:            32 MiB (1 instance)
+CPUs sharing an L3:  0-7
+```
+
+- Genoa 的一個 CCX 就是 8 核共用 32 MiB L3。這台的 8 個 vCPU 剛好全在同一個 CCX 裡。
+- 所以在這個機型上，「同 CCX vs 跨 CCX」**沒有東西可以比**，`experiments-ccx.sh` 偵測到只有一組 L3，就直接結束了。
+- 要做這個比較，至少要 m7a.4xlarge（16 vCPU）。但目前 Spot 配額是 8 vCPU（提升到 16 的申請還在處理），所以先跳過。
+
+### 5.2 CPU Manager 第一次跑：agent 沒有 `/etc/rancher/k3s`
+
+- **現象**：playbook 在寫 `/etc/rancher/k3s/config.yaml` 時失敗：`Destination directory /etc/rancher/k3s does not exist`。
+- **根因**：k3s 安裝腳本只在 server 上建這個目錄（放 `k3s.yaml`）。agent 是用環境變數加入叢集的，不會建這個目錄。
+- **更大的問題**：失敗點在 drain **之後**，所以節點停在 cordoned 狀態，vLLM 被趕走後一直 Pending。
+- **修法**：
+  - 先建目錄。
+  - drain 之後的步驟全部包進 `block`，用 `always` 保證一定會啟動 agent 並 uncordon。
+  - 這是維運腳本的基本原則：**改變狀態的步驟失敗時，也要把系統還原到可服務的狀態**。
+
 ---
 
 ## 6. 成本

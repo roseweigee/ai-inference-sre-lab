@@ -50,7 +50,7 @@ kind: Job
 metadata: { name: ${name} }
 spec:
   backoffLimit: 0
-  ttlSecondsAfterFinished: 600
+  ttlSecondsAfterFinished: 3600     # keep finished jobs (and their logs) for an hour
   template:
     spec:
       restartPolicy: Never
@@ -68,10 +68,22 @@ spec:
             requests: { cpu: 500m, memory: 256Mi }
             limits: { memory: 1Gi }
 EOF
-  if ! kubectl -n "$PGNS" wait job/"$name" --for=condition=complete --timeout="${timeout}s" >/dev/null; then
-    log "pgbench job $name failed:"; kubectl -n "$PGNS" logs job/"$name" | tail -20; return 1
-  fi
-  kubectl -n "$PGNS" logs job/"$name"
+  # Poll for success OR failure. `kubectl wait --for=condition=complete` alone sits out the whole timeout
+  # when the job fails (first run, 17:49: a failed init was only noticed 15 minutes later).
+  local deadline=$((SECONDS + timeout)) ok fail
+  while ((SECONDS < deadline)); do
+    ok=$(kubectl -n "$PGNS" get job "$name" -o jsonpath='{.status.succeeded}' 2>/dev/null || true)
+    fail=$(kubectl -n "$PGNS" get job "$name" -o jsonpath='{.status.failed}' 2>/dev/null || true)
+    [ "${ok:-0}" -ge 1 ] && { kubectl -n "$PGNS" logs job/"$name"; return 0; }
+    [ "${fail:-0}" -ge 1 ] && break
+    sleep 5
+  done
+  log "pgbench job $name did not succeed. Its log:"
+  kubectl -n "$PGNS" logs job/"$name" 2>&1 | tail -20
+  log "job pods:"; kubectl -n "$PGNS" get pods -l job-name="$name" -o wide 2>&1
+  log "postgres pod:"; kubectl -n "$PGNS" get pods -l app=postgres -o wide 2>&1
+  kubectl -n "$PGNS" logs deploy/postgres --tail=15 2>&1
+  return 1
 }
 
 deploy() {  # cpu_request cpu_limit

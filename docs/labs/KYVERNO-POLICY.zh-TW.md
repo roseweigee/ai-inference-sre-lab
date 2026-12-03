@@ -197,7 +197,7 @@ kubeconfig 寫在 `~/.kube/kind-policy-lab`，不會動到 AWS 叢集用的那�
 ## 7. 限制與下一步
 
 - **端對端已在本機 kind 上跑過（2026-12-03 21:31）**：namespace 預設值有產生，2 個部署被接受、8 個被拒絕，`all checks passed`。
-- **那次結果裡有一個是假的「通過」**：`privileged` 那個測試部署同時設了 `privileged: true` 和 `allowPrivilegeEscalation: false`，這個組合 Kubernetes API server 自己就不接受（`The Deployment "privileged" is invalid`），根本還沒輪到 Kyverno。腳本只檢查「有沒有被拒絕」，所以沒發現。已修正兩處：測試部署改成只設 `privileged: true`；腳本改成被拒絕的原因必須是 `Policy ...`（來自 Kyverno），不是任何錯誤都算。修正後的版本還要再跑一次確認。
+- **那次結果裡有一個是假的「通過」**：`privileged` 那個測試部署同時設了 `privileged: true` 和 `allowPrivilegeEscalation: false`，這個組合 Kubernetes API server 自己就不接受（`The Deployment "privileged" is invalid`），根本還沒輪到 Kyverno。腳本只檢查「有沒有被拒絕」，所以沒發現。已修正兩處：測試部署改成只設 `privileged: true`；腳本改成被拒絕的原因必須是 `Policy ...`（來自 Kyverno），不是任何錯誤都算。修正後在 2026-12-04 00:21 重跑：10 個部署全部符合預期，8 個被拒絕的原因都是 `Policy ...`（Kyverno）。`privileged` 現在被 `disallow-root` 擋下，觸發的是 `allowPrivilegeEscalation` 那一條：Kubernetes 不允許 privileged 容器同時設 `allowPrivilegeEscalation: false`，所以 privileged 容器一定會先違反這一條，「不能 privileged」那條檢查實際上是第二道防線。
 - Helm chart 版本沒有固定（`KYVERNO_CHART_VERSION` 可以指定）；政策用的是 `policies.kyverno.io/v1`，Kyverno 1.17 之後的版本都支援。
 - registry 允許清單是 lab 用的；在銀行會是唯一一個內部 registry。
 - 下一步：在 lab 的 k3s 上以 Audit 模式跑一次，看現有的 vLLM、監控元件有多少違規，寫成 PolicyReport 的實例；加一條 ImageValidatingPolicy 驗證 image 簽章。

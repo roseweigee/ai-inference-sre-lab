@@ -1,0 +1,476 @@
+# AWS 第一次實跑紀錄（2026-12-03）
+
+> 這份是「實際做過」的紀錄，不是教學範本。每個數字都來自當天的終端機輸出或截圖；沒量到的地方寫「未量測」。
+> 截圖都放在 `docs/labs/img/aws/`，已裁掉帳號 ID、帳號名稱、email、電話、瀏覽器網址列。
+> 帳號相關的值在文中一律寫成 `<ACCOUNT_ID>`、`<nginx-1 公網 IP>` 這種佔位符。
+
+相關文件：
+- 架構與程式碼說明：[AWS-TERRAFORM.zh-TW.md](AWS-TERRAFORM.zh-TW.md)
+- CPU pinning 理論：[CPU-PINNING.zh-TW.md](CPU-PINNING.zh-TW.md)
+- 成本計算方法：[FINOPS.zh-TW.md](FINOPS.zh-TW.md)
+- NGINX 前端：[NGINX-HA.zh-TW.md](NGINX-HA.zh-TW.md)
+
+---
+
+## 0. 一句話總結
+
+從一個全新的 AWS 帳號開始，用 Terraform 建出網路、k3s 叢集和 NGINX 前端，再用 Ansible 把原本跑在 GCP 的整套 stack 原封不動部署上去（Vault、KServe、vLLM、監控）。結果是 vLLM 可以從公網經 NGINX 呼叫。
+
+接著做基準測試時發現 CPU throttling 高達約 90%。追到根因：vLLM 自動綁了 7 條 OpenMP 執行緒，但 CPU limit 只有 6。改成綁 6 條之後，c=8 的吞吐量從 **150.65 → 179.01 tok/s（+19%）**，p95 從 7.048 s 降到 5.967 s。
+
+這次的性質是 **Replatform**（換平台、同一套應用與部署工具），不是資料搬遷。資料搬遷（Velero 備份還原）是下一步。
+
+---
+
+## 1. 時間軸
+
+| 時間（台灣） | 做了什麼 | 結果 |
+|---|---|---|
+| 上午 | 註冊 AWS 帳號、開 MFA、開 IAM 帳單存取 | 中間遇到 400 錯誤（見 §3.1） |
+| 約 11:00 | 建 IAM 使用者 `rhosyn-admin`、設定 AWS CLI | 第一次 AccessDenied（見 §3.2） |
+| 約 11:09 | 送出 Spot vCPU 配額提升申請（8 → 16） | `CASE_OPENED` |
+| — | `bootstrap`：S3 state bucket + GitHub OIDC plan role | 成功 |
+| — | 推上 GitHub，terraform workflow #1 | static 通過；plan 因為 secret 還沒設而跳過 |
+| — | `make aws-plan` 第一次 | 2 個錯誤（見 §3.4） |
+| — | `make aws-apply` 第一次 | 5 個錯誤，都是新帳號限制（見 §3.5） |
+| 11:56 | 拿到 kubeconfig，兩個節點 Ready | k3s v1.30.6 |
+| 約 12:06 | `make stack` 完成、vLLM 啟動 | `failed=0` |
+| — | 經 NGINX 打 `/v1/completions` | 成功 |
+| 12:22–12:31 | 基準測試 c=1/2/4/8（auto 綁核） | c=8：150.65 tok/s |
+| 12:27 | 抓 AWS 即時價格 | 見 §6 |
+| 12:23–12:31 | Grafana 看到 throttling 約 90% | 開始追根因 |
+| 約 12:40 | 改 `VLLM_CPU_OMP_THREADS_BIND=0-5`、滾動更新卡住 | 手動刪舊 pod 解開（見 §3.9） |
+| 約 12:45 | 修正後第一次跑 | 165.16 tok/s |
+| — | 第二次跑 | **179.01 tok/s** |
+| 12:53 | 經 NGINX 跑 160 個請求 | 160 個全錯：self-signed TLS（見 §3.11） |
+
+Grafana 和 vLLM log 是 UTC，所以截圖上的 04:xx 就是台灣的 12:xx。
+
+---
+
+## 2. 最後建出來的環境
+
+```
+                Internet
+                    │  HTTPS 443（self-signed）
+          ┌─────────┴─────────┐
+          │ nginx-1  nginx-2  │  t4g.small ×2（ARM, On-Demand）
+          └─────────┬─────────┘  ← 新帳號還不能建 NLB，暫時直接打 nginx-1
+                    │  NodePort
+   ┌────────────────┴────────────────┐
+   │ k3s-server   m7a.xlarge  On-Demand │  control-plane + Vault + 監控
+   │ k3s-agent-1  m7a.2xlarge Spot      │  vLLM（AMD EPYC Genoa, 8 vCPU）
+   └─────────────────────────────────┘
+          VPC 10.20.0.0/16，ap-northeast-1
+```
+
+| 項目 | 值 |
+|---|---|
+| Region | ap-northeast-1（東京） |
+| k3s | v1.30.6+k3s1，Ubuntu 24.04.5，kernel 7.0.0-1018-aws |
+| 模型 | Qwen/Qwen2.5-0.5B-Instruct，vLLM v0.24.0（CPU 後端），max_model_len 2048 |
+| vLLM 資源 | requests 4 CPU / limits 6 CPU |
+| 對外端點 | `https://<nginx-1 公網 IP>/v1/completions`（`terraform output -raw endpoint`） |
+| 每小時成本 | 約 US$0.59（見 §6） |
+
+![兩個節點 Ready](img/aws/01-k3s-nodes-ready.png)
+
+`INTERNAL-IP` 是 10.20.0.x，`EXTERNAL-IP` 是 `<none>`。叢集節點在私有子網路裡，對外只開 NGINX。
+
+---
+
+## 3. 每一步與踩到的坑
+
+每個坑都照同一個格式寫：**現象 → 根因 → 修法 → 學到什麼**。
+
+### 3.1 註冊帳號：落到新版「projects」流程、MFA 之後 400
+
+- **現象**：註冊頁把我帶到新的 Builder ID / projects 體驗，不是傳統的 root 帳號。設好 MFA 後出現 HTTP 400。
+- **根因**：新流程和傳統 console 登入是兩條不同的路，MFA 完成後的 redirect 沒有接回 console。
+- **修法**：改走傳統（進階）註冊，再直接開 `https://console.aws.amazon.com/` 登入。
+- **學到**：root 帳號只用來開 IAM 使用者和帳單權限，日常操作都用 IAM 使用者。
+
+### 3.2 IAM：AdministratorAccess 放成了「許可範圍」
+
+- **現象**：`aws sts get-caller-identity` 成功，但後面的指令全部 `AccessDenied`。
+- **根因**：建使用者時把 AdministratorAccess 設成 **permissions boundary（許可範圍）**，沒有掛成 **permission policy（許可政策）**。
+
+![錯誤：AdministratorAccess 只是許可範圍](img/aws/06-iam-boundary-mistake.png)
+
+- **原理**：AWS 的有效權限是兩者的**交集**。
+  - 許可政策決定「給你什麼」。
+  - 許可範圍決定「最多能給到哪裡」。
+  - 只有範圍、沒有政策，交集就是「幾乎什麼都沒有」（只剩 IAMUserChangePassword）。
+  - 許可範圍是給「委派別人建使用者」時用的護欄，不是拿來給權限的。
+- **修法**：直接掛上 AdministratorAccess 政策，並移除許可範圍。
+
+![修正後：直接掛政策，許可範圍未設定](img/aws/07-iam-policy-fixed.png)
+
+- 另外要用 root 開「IAM 使用者和角色存取帳單資訊」，IAM 使用者才看得到 Billing 和 Budgets：
+
+![IAM 帳單存取已啟用](img/aws/08-iam-billing-access.png)
+
+### 3.3 Bootstrap 與 GitHub Actions
+
+`infra/aws/bootstrap` 只跑一次，建兩樣東西：
+
+1. **S3 state bucket**（`ai-inference-sre-lab-tfstate-<ACCOUNT_ID>`）
+   - 開 versioning 與加密，靠 `use_lockfile` 做鎖。
+   - Terraform 1.10 以後不需要 DynamoDB 也能鎖。
+2. **GitHub OIDC plan role**（`ai-inference-sre-lab-github-plan`）
+   - GitHub Actions 用 OIDC token 換短效憑證，repo 裡不需要放任何 access key。
+   - 這個 role 只有唯讀加讀 state 的權限，所以 CI 只能 `plan`，不能 `apply`。
+
+坑：
+
+- `backend.hcl` 和 `terraform.tfvars` 一開始建在 `bootstrap/` 底下。它們應該在 `envs/dev/`，因為 bootstrap 自己的 state 是本機的，dev 才用遠端 state。
+- tfvars 裡的 email 佔位符忘了改。
+
+第一次 workflow：static job（fmt / validate / tflint）通過。plan job 因為 `AWS_PLAN_ROLE_ARN` secret 還沒設，所以**刻意跳過**，不是失敗。設計上沒有 secret 時要能安全跳過，fork 的 PR 也不會壞。
+
+![terraform workflow #1](img/aws/04-gha-terraform-run1.png)
+
+還有 3 個 Node.js 20 deprecation 警告，是 `actions/checkout@v4` 這類 action 的版本問題，不影響結果，之後升版即可：
+
+![Node 20 警告](img/aws/05-gha-node20-warnings.png)
+
+### 3.4 `make aws-plan` 的兩個錯誤（commit 2abcffb）
+
+**錯誤 1：`count` 依賴一個 apply 之後才知道的值**
+
+- **現象**：`Invalid count argument ... depends on resource attributes that cannot be determined until apply`。
+- **根因**：寫了 `count = var.ingress_sg_id != null ? 1 : 0`。那個 SG id 在 plan 時是 `(known after apply)`。
+- **原理**：
+  - `count` / `for_each` 決定「要建幾個資源」，plan 階段就必須知道。
+  - 資源的 id 要等 AWS 真的建出來才有。
+  - 所以「建幾個」不能依賴「別的資源的 id」。
+- **修法**：改成一個 plan 時就確定的布林 `allow_nodeports_from_ingress = true`，id 只放在資源本體裡用。
+
+**錯誤 2：名稱超過 32 字元**
+
+- **根因**：ELB 和 target group 的名稱上限是 32 字元。`ai-inference-sre-lab-dev-tg-30080` 超過了。
+- **修法**：加 `short_name = "aisre-dev"`，名稱改成 `aisre-dev-nlb`、`aisre-dev-tg-30080`。
+
+### 3.5 `make aws-apply` 的五個錯誤：新帳號限制（commit 8c8085c）
+
+這些在已經用了一段時間的帳號上都不會出現，**只有全新帳號才會撞到**。
+
+| # | 錯誤 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | S3 lifecycle：expiration 天數不合法 | 備份保留 7 天，但規則裡有「30 天轉 IA」。AWS 要求 expiration 必須比所有 transition 晚 | transition 改成 dynamic block，只保留 `days < retention_days` 的 |
+| 2–4 | Cost allocation tag key 找不到（×3） | tag 要先出現在**帳單**上（約 24 小時）才能啟用成成本分攤標籤 | 加 `activate_cost_allocation_tags`，預設 false，隔天再開 |
+| 5 | Anomaly monitor 超過上限 | 每個帳號只能有一個 SERVICE 類型的 monitor，AWS 已經自動建了一個 | 加 `create_anomaly_monitor = false`，用 `anomaly_monitor_arn` 訂閱既有的那個 |
+| 6 | `This AWS account currently does not support creating load balancers` | 新帳號要開 Support case 才能建 ELB | 加 `create_load_balancer`，暫時 false：不建 NLB，SG 開放直連 NGINX，`endpoint` output 用 `coalesce()` 退回 nginx-1 的 IP |
+
+第 6 個是「第 5 種」錯誤，因為 tag 那個錯誤出現了 3 次，所以總共 6 行。
+
+**學到**：
+
+- 把「帳號層級的前提」做成變數開關，而不是寫死。同一份 code 在新帳號和舊帳號都要能跑。
+- 這也是為什麼 dev 和 prod 要分開 `envs/`：開關的值不一樣，模組是同一份。
+
+### 3.6 叢集連線
+
+- 本機的 `KUBECONFIG` 還指著 GCP 的叢集，所以 `kubectl` timeout。
+- 修法：`make kubeconfig` 會從 server 抓 `/etc/rancher/k3s/k3s.yaml`，把 server 位址換成可連的 IP。接著 `export KUBECONFIG=$PWD/kubeconfig`。
+- **教訓**：每開一個新的終端機視窗，都要重新 `export KUBECONFIG=...` 和 `source .venv/bin/activate`，不然會打到錯的叢集，或找不到套件。
+  - 建議做一個 `env.sh`，每個新視窗先 `source env.sh`。
+  - venv 一開始建在家目錄，後來改建在 repo 裡。
+
+### 3.7 Vault port-forward 卡住：11 月 19 日的殭屍程序
+
+- **現象**：`make stack` 在 vault-secret 這步 timeout。
+- **追查**：
+  - `lsof -i :8200` 發現 8200 埠已被佔用。
+  - `ps` 看到一個 **11 月 19 日**（之前做 GCP lab 時）留下的 `kubectl port-forward`，還在背景跑。
+- **根因**：新的 port-forward 綁不到 8200，Ansible 連到的是舊的、指向已經不存在的 GCP 叢集的那條。
+- **修法**：`kill` 掉舊程序，重跑 `make stack`，PLAY RECAP `failed=0`。
+- **學到**：背景 port-forward 不會自己死。腳本裡用到 port-forward 時，要記錄 PID 並在結束時 `trap` 清掉。
+
+### 3.8 第一次打通
+
+```bash
+# 叢集內（經 port-forward 18080）
+curl -s http://127.0.0.1:18080/v1/models -H "Authorization: Bearer $VLLM_API_KEY"
+```
+
+![/v1/models](img/aws/02-vllm-models.png)
+
+```bash
+# 公網 → NGINX（443, self-signed 所以 -k）→ NodePort → vLLM
+ENDPOINT=$(terraform -chdir=infra/aws/envs/dev output -raw endpoint)
+curl -sk "$ENDPOINT" -H "Authorization: Bearer $VLLM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","prompt":"Hello from AWS, ","max_tokens":20}'
+```
+
+![經 NGINX 的 completion](img/aws/03-completion-via-nginx.png)
+
+`system_fingerprint: vllm-0.24.0`，`completion_tokens: 20`。整條路徑通了：Internet → NGINX → NodePort → KServe predictor → vLLM。
+
+### 3.9 改綁核時的滾動更新死結
+
+- **現象**：改了 isvc 的環境變數之後，新 pod 一直 `Pending`，事件是 `Insufficient cpu`。
+- **根因**：
+  - Deployment 預設 `maxUnavailable: 25%`、`maxSurge: 25%`。只有 1 個副本時，25% 往下取整是 0、往上取整是 1，所以變成「新的先起來，舊的才砍」。
+  - 但 agent 只有 8 vCPU，舊 pod 已經 request 4。新 pod 也要 4，加上 DaemonSet 和系統保留就不夠了。
+  - 新的等舊的讓位，舊的等新的 Ready，形成死結。
+- **修法**：手動刪掉舊 pod。舊 ReplicaSet 又補了一個 pod，那個也 Pending，等 rollout 完成後被清掉。
+- **自動化**：`bench/lib.sh` 的 `wait_rollout` 會偵測「新 pod 連續 3 次 Pending」，然後自動刪掉舊 hash 的 pod。
+- **面試講法**：
+  - 單節點或剩餘容量不足時，rolling update 的 surge 策略會死結。
+  - 正式環境的解法是留 headroom（N+1 容量），或對這類工作負載改用 `Recreate` 策略，接受短暫中斷。
+
+### 3.10 Grafana 的兩個假象
+
+1. **儀表板跟著 pod 名稱走**。新 pod 起來後，Grafana 預設還停在舊 pod，看起來像「沒資料」：
+
+   ![舊 pod 已刪除，No data](img/aws/17-grafana-old-pod-no-data.png)
+
+2. **rate 視窗會把短的壓測抹平**。一輪 c=8、40 個請求只跑三十幾秒，`rate(...[5m])` 會把它平均掉。修正後的 throttling 圖看起來只到 25%，CPU 也只有 0.9 核。這不代表 vLLM 只用了 0.9 核，是視窗太長。
+   - 所以後面改用 **cgroup `cpu.stat` 的前後差值**來算，不靠 Grafana。
+
+### 3.11 從筆電打 NGINX：160 個請求全錯
+
+![160 errors](img/aws/19-nginx-bench-errors.png)
+
+- **根因（主因）**：NGINX 用 self-signed 憑證，`httpx` 預設驗證憑證，所以每個請求都 TLS 失敗。
+- 上面那幾行 `portforward.go ... Timeout occurred` 是另一個背景 port-forward 在吵，跟這次的錯誤無關，但也說明了**從手機熱點跑 port-forward 不穩**。
+- **修法**：
+  - `loadtest.py` 加 `--insecure`。只給 lab 的 self-signed 用，正式環境要換 ACM 或 Let's Encrypt 憑證。
+  - 叢集內的壓測改成在 k3s-server 上跑一個 Kubernetes Job（`bench/lib.sh` 的 `run_load`），不再經過筆電的 port-forward。網路抖動不會再污染延遲數字。
+
+---
+
+## 4. 基準測試
+
+設定：`bench/loadtest.py`，每個並發等級 40 個請求，`max_tokens` 依腳本預設，經 port-forward 打 `vllm-cpu-predictor`。
+
+### 4.1 第一輪：預設（auto 綁核）
+
+![auto binding c=1..8](img/aws/10-bench-auto-binding.png)
+
+| 並發 | ok | tok/s | p50 (s) | p95 (s) | req/s |
+|---|---|---|---|---|---|
+| 1 | 40 | 21.33 | 5.914 | 6.725 | 0.167 |
+| 2 | 40 | 41.66 | 6.134 | 6.825 | 0.325 |
+| 4 | 40 | 80.96 | 6.199 | 6.634 | 0.633 |
+| 8 | 40 | 150.65 | 6.754 | 7.048 | 1.177 |
+
+- 吞吐量幾乎隨並發線性成長，這是 continuous batching 的效果。
+- 但 c=8 的 p50 從 5.9 s 漲到 6.75 s，表示有東西在拖。
+
+vLLM 自己的 log 也對得上：單一請求時生成速度約 22 tok/s。
+
+![vLLM engine log](img/aws/11-vllm-engine-logs.png)
+
+### 4.2 發現 throttling
+
+壓測期間 Grafana 的 CPU Throttling 面板：
+
+![throttling 約 90%](img/aws/12-grafana-throttling-before.png)
+
+- CPU Usage 爬到接近 6（剛好是 limit），**throttling 維持在 90% 以上**。
+- 這裡的 throttling = `nr_throttled / nr_periods`。在 CFS 的每個 100 ms 週期裡，有 9 成的週期 container 把配額用完、被暫停到下個週期。
+
+### 4.3 追根因
+
+**第一步：看 cgroup 原始計數**
+
+![cpu.stat 與 OMP 設定](img/aws/13-cpustat-and-omp-auto.png)
+
+- `nr_periods 15942`、`nr_throttled 4281`，從 pod 啟動累計到當時。
+  - 這包含大量閒置時間，所以平均只有 27%，壓測期間才是 90%。
+- log 裡 `VLLM_CPU_OMP_THREADS_BIND='auto'`。
+
+**第二步：看 vLLM 實際綁了哪些核**
+
+![core ids 0-6](img/aws/14-omp-core-ids.png)
+
+```
+local_rank=0, core ids=[0, 1, 2, 3, 4, 5, 6]
+reserved_cpus=[7]
+```
+
+**根因**：
+
+- vLLM 的 auto 模式看的是**節點**上的 CPU（8 顆），保留 1 顆給自己的 API server，剩下 7 顆跑 OpenMP。
+- 但 container 的 CPU limit 是 **6**。
+- CFS quota 限的是「CPU 時間」，不是「哪幾顆核」：
+  - 7 條執行緒同時忙，每 100 ms 會用掉 700 ms 的 CPU 時間。
+  - 配額只有 600 ms，所以每個週期都在約 86 ms 時被全部暫停，等下個週期。
+- OpenMP 的平行迴圈要等**最慢的那條執行緒**到達 barrier。任何一條被暫停，其他 6 條都得空等。
+
+這就是「limit 和執行緒數對不上」的經典問題。GCP 那邊沒出現，因為 GCP 的 CPU 一直穩在 4.00 核，配置不同。
+
+**第三步：修正**
+
+```bash
+kubectl -n llm patch isvc vllm-cpu --type=json -p='[
+  {"op":"replace","path":"/spec/predictor/model/env/3/value","value":"0-5"}]'
+```
+
+`VLLM_CPU_OMP_THREADS_BIND=0-5` 讓 OpenMP 只用 6 條執行緒，跟 limit 一致。
+
+### 4.4 修正後
+
+| 測試 | 並發 | tok/s | p50 (s) | p95 (s) | 跟 auto 比 |
+|---|---|---|---|---|---|
+| auto（修正前） | 8 | 150.65 | 6.754 | 7.048 | — |
+| bind 0-5，重啟後第一次 | 8 | 165.16 | 5.854 | 7.398 | +9.6% |
+| bind 0-5，第二次 | 8 | **179.01** | **5.690** | **5.967** | **+18.8%** |
+
+![bind 0-5 第一次](img/aws/15-bench-bind-0-5.png)
+![bind 0-5 第二次](img/aws/18-bench-bind-0-5-rerun.png)
+
+**為什麼第一次比較慢**：重啟後的暖機效應。
+
+- PyTorch inductor 會對還沒編譯過的形狀做編譯，prefix cache 是空的，記憶體配置也還沒穩定。
+- 第一次 p95 7.398 s 甚至比修正前還高，就是被前幾個冷請求拉高的。
+- 所以 `bench/lib.sh` 現在每次量測前都先跑 16 個請求暖機，結果丟掉不算。
+
+**修正後還有沒有 throttling**：有，但少很多。
+
+- 用 `cpu.stat` 前後差值：(1309 − 560) / (7051 − 4679) = 749 / 2372 = **31.6%**。
+- 這個視窗包含閒置時間，而且 API server 程序（tokenize、HTTP）也在同一個 container 裡和 6 條 OMP 執行緒搶那 6 核配額。
+- 下一步可以試 `0-4`（留 1 核給 API server）或把 limit 提到 7。
+
+### 4.5 跟 GCP 比
+
+| 環境 | 機型 | c=8 tok/s | p50 (s) |
+|---|---|---|---|
+| GCP（之前） | C3D（AMD Genoa） | 180.52 | 5.653 |
+| AWS（修正後） | m7a.2xlarge（AMD Genoa） | 179.01 | 5.690 |
+
+修正之後兩邊幾乎一樣（差 0.8%）。**同一套 manifest 換雲端，效能可以重現**，前提是 CPU 設定要和節點對齊。
+
+---
+
+## 5. 下午：AMD 實驗（CPU Manager 與 CCX）
+
+上午的修正是在「應用層」把執行緒數和 limit 對齊。下午要驗證「kubelet 層」的做法：
+
+- **CPU Manager static policy**：
+  - Guaranteed QoS（requests = limits，且是整數）的 pod 會拿到**獨佔的核**，用 cpuset 綁死，不和別人共用。
+  - 理論上鄰居再吵也不會影響它。
+- **CCX（Core Complex）**：
+  - AMD EPYC 把核分成好幾組，每組共用一塊 L3 cache。
+  - 執行緒放在同一個 CCX 裡，L3 命中率比較高；跨 CCX 要經過 Infinity Fabric，延遲比較高。
+
+| 案例 | CPU Manager | QoS | 綁核 | 鄰居 |
+|---|---|---|---|---|
+| A | none | Burstable 4/6 | 0-5 | 安靜 |
+| B | none | Burstable 4/6 | 0-5 | 吵（stress-ng） |
+| C | static | Guaranteed 6/6 | auto | 吵 |
+| D | static | Guaranteed 6/6 | auto | 安靜 |
+
+**預期**：B 比 A 慢很多（共享核被搶），C 和 D 差不多（獨佔核不受影響）。
+
+```bash
+make cpu-topology                 # 先看 L3 分組，存到 bench/results/topology-<日期>.txt
+./bench/experiments-cpumanager.sh # A→D 約 45–60 分鐘
+make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會直接說明並結束
+```
+
+結果（跑完填入，只填實際數字）：
+
+| 案例 | tok/s | p50 (s) | p95 (s) | QoS | cpuset | throttled |
+|---|---|---|---|---|---|---|
+| A | 未量測 | | | | | |
+| B | 未量測 | | | | | |
+| C | 未量測 | | | | | |
+| D | 未量測 | | | | | |
+
+---
+
+## 6. 成本
+
+### 6.1 即時價格
+
+![fetch-prices](img/aws/09-fetch-prices.png)
+
+ap-northeast-1，2026-12-03T04:27Z，USD/小時：
+
+| 機型 | On-Demand | Spot | Spot 折扣 |
+|---|---|---|---|
+| m7a.xlarge | 0.29946 | 0.1057 | 65% |
+| m7a.2xlarge | 0.59892 | 0.2447 | 59% |
+| c7a.2xlarge | 0.5168 | 0.2005 | 61% |
+| t4g.small | 0.0216 | 0.0075 | 65% |
+| g6.xlarge（GPU，參考） | 1.1672 | 0.5915 | 49% |
+
+### 6.2 每百萬 token 成本
+
+dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
+
+```
+每小時 = 0.29946 + 0.2447 + 2 × 0.0216 = 0.5874 USD
+每小時 token = 179.01 × 3600 = 644,436
+每 1M token = 0.5874 / 0.644436 ≈ US$0.91
+```
+
+| 情境 | 每小時 | 每 1M token |
+|---|---|---|
+| 現在的配置（agent Spot） | US$0.587 | 約 US$0.91 |
+| 全部 On-Demand | US$0.942 | 約 US$1.46 |
+
+**這個數字的前提與漏算**：
+
+- 假設 **100% 使用率**。實際上沒流量時也在付錢，使用率 30% 時成本約變 3 倍。
+- 沒算 public IPv4（每個 US$0.005/h）、EBS、跨 AZ 流量、CloudWatch。
+- `cost_per_token.py --spot-scope agents` 就是照這個配置算的；`--spot-scope all` 是假設全部都用 Spot。
+
+### 6.3 為什麼一定要 destroy
+
+- 這套放一個月：0.5874 × 730 ≈ **US$430**，預算只有 US$30。
+- **用完一定要 `make aws-destroy`**。Budget 告警只會通知，不會自動關機。
+
+---
+
+## 7. 安全上做對的事
+
+- Access key 從來沒有貼進聊天或 Git。CLI 憑證放在 `~/.aws/credentials`。
+- GitHub Actions 用 OIDC 換短效憑證，repo 裡沒有長期金鑰，而且 role 只能 plan。
+- `terraform.tfvars`、`backend.hcl`、`kubeconfig`、SSH 私鑰都在 `.gitignore`。
+- 實例開 IMDSv2（防 SSRF 偷 metadata 憑證），SSH 只開給 `admin_cidrs`。
+- 截圖放進 repo 前裁掉了帳號 ID、帳號名稱、email、電話、網址列；含個資的 MFA 頁和帳號設定頁沒有放。
+
+---
+
+## 8. 學到的（可以直接拿去面試講）
+
+1. **「limit 和執行緒數要對齊」**
+   - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
+   - 平行運算要等最慢的那條，所以損失被放大。
+   - 實測修正後 +19% 吞吐、p95 −15%。
+   - 偵測方法：`cpu.stat` 的 `nr_throttled/nr_periods`，加上應用自己印出的綁核資訊。
+2. **新帳號限制要做成開關**：ELB、cost allocation tag、anomaly monitor、配額都是帳號狀態，不是 code 的錯。用變數控制，同一份模組才能在所有帳號跑。
+3. **Terraform 的 plan-time vs apply-time**：`count`/`for_each` 不能依賴 apply 後才知道的值。
+4. **IAM 許可範圍 ≠ 許可政策**：有效權限是交集。
+5. **量測紀律**：
+   - 暖機要丟掉。
+   - 短測不要信 Grafana 的 rate，用計數器差值。
+   - 壓測工具放在叢集內，排除網路抖動。
+   - 同一條件跑兩次以上。
+6. **容量不足時 rolling update 會死結**：留 headroom 或用 Recreate。
+7. **這是 Replatform 不是 Migration**：應用和部署工具不變，只換底層平台。真正的遷移還要搬狀態（Vault 資料、PV），下一步用 Velero 做。
+
+面試時的 STAR 版本（約 1 分鐘）：
+
+> **S**：把一套原本跑在 GCP 的 LLM 推論 lab 用 Terraform 搬到 AWS，基準測試發現吞吐量比 GCP 低約 17%。
+> **T**：找出原因並修正，要能用數據證明。
+> **A**：Grafana 顯示 CPU throttling 約 90%。看 cgroup `cpu.stat` 確認是 CFS quota。再看 vLLM log，發現它自動開了 7 條 OpenMP 執行緒，但 container limit 是 6。把綁核改成 6 條，並在量測腳本加暖機、改用計數器差值。
+> **R**：吞吐量從 150.65 提升到 179.01 tok/s（+19%），p95 從 7.05 降到 5.97 秒，和 GCP 的 180.52 只差 0.8%。每百萬 token 成本約 US$0.91。
+
+---
+
+## 9. 還沒做的
+
+- [ ] AMD 實驗（§5）：跑完填表。
+- [ ] 開 ELB Support case，通過後 `create_load_balancer = true`，NGINX 前面掛 NLB。
+- [ ] 隔天開 `activate_cost_allocation_tags = true`。
+- [ ] 設好 GitHub secrets，讓 CI 真的跑 plan。
+- [ ] 升級 Node 20 的 actions。
+- [ ] 試 `VLLM_CPU_OMP_THREADS_BIND=0-4` 或 limit 7。
+- [ ] Velero 從 GCP 搬到 AWS（Vault 先改成持久化）。
+- [ ] **`make aws-destroy`**。

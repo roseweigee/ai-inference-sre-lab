@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared helpers for the CPU experiments (source it: `source bench/lib.sh`).
 #
-# Why these exist (all found on the first AWS run, 2026-12-03, see docs/labs/AWS-FIRST-RUN.zh-TW.md):
+# Why these exist (all found on the first AWS run, 2026-12-03, see docs/labs/AWS-PLATFORM.zh-TW.md and docs/labs/AMD-EPYC-CPU-TUNING.zh-TW.md):
 #  - run_load runs the load generator as a Job INSIDE the cluster, on k3s-server. The laptop's
 #    `kubectl port-forward` goes laptop → API server → kubelet → pod; over a mobile network it timed out
 #    under 8 concurrent requests, and it can stay attached to a pod that no longer exists.

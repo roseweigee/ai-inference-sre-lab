@@ -1,0 +1,367 @@
+# AMD EPYC 上的 LLM CPU 推論調校：從 89% throttling 到吞吐量 +31%
+
+**AMD EPYC Genoa (m7a) · vLLM CPU 後端 · Kubernetes CPU Manager · cgroup CFS · 成本/每百萬 token**
+
+| 做了什麼 | 結果 |
+|---|---|
+| 在 AMD EPYC 9R14（AWS m7a.2xlarge）上跑 vLLM CPU 推論，發現 CPU throttling 約 90% | 追到根因：執行緒數與 CPU 配額不對齊 |
+| 應用層修正 → kubelet 層修正（CPU Manager static + Guaranteed QoS） | throttling 89% → **28%**，吞吐量 162 → **212 tok/s（+31%）**，p50 −24% |
+| 換算成本 | 每百萬 token US\$1.01 → **US\$0.77**，比 GCP C3D 上的同一套服務快 17.5% |
+
+所有數字都來自 2026-12-03 當天的實測輸出。
+測試環境怎麼建的（Terraform + Ansible）見 [用 Terraform + Ansible 在 AWS 建置 LLM 推論平台](AWS-PLATFORM.zh-TW.md)。
+
+相關文件：
+- CPU pinning 理論：[CPU-PINNING.zh-TW.md](CPU-PINNING.zh-TW.md)
+- 成本計算方法：[FINOPS.zh-TW.md](FINOPS.zh-TW.md)
+
+---
+
+## 0. 摘要
+
+vLLM 在 CPU 上做推論時，用 OpenMP 開多條執行緒平行計算。Kubernetes 用 cgroup 的 CFS quota 限制 container 的 CPU。這兩者沒對齊時，container 每 100 ms 都會用完配額、被暫停，平行計算整批卡住。
+
+1. **發現**：c=8 壓測時 Grafana 顯示 throttling 約 90%。vLLM 自動開了 7 條執行緒，但 limit 只有 6。
+2. **應用層修正**：手動綁 6 條，吞吐量 150.65 → 179.01 tok/s。但改進量測方法後發現 throttling 仍有 79–89%，治標不治本。
+3. **kubelet 層修正**：開 CPU Manager static policy + Guaranteed QoS，pod 拿到 6 顆獨佔核。vLLM 看到正確的 CPU 數量，自己切成「5 條推論執行緒 + 1 顆給 API server」。throttling 降到 **28%**，吞吐量 **212.15 tok/s**，比同時段的 Burstable 設定高 **31%**。
+
+---
+
+## 1. 測試環境
+
+| 項目 | 值 |
+|---|---|
+| 推論節點 | AWS m7a.2xlarge（Spot），ap-northeast-1 |
+| CPU | **AMD EPYC 9R14**（AWS 客製 Genoa，第 4 代 EPYC），8 vCPU |
+| 拓撲 | 1 socket、1 NUMA node、**1 個 CCX**（8 核共用 32 MiB L3）、**不開 SMT**（1 vCPU = 1 實體核） |
+| Kubernetes | k3s v1.30.6，kernel 7.0.0-1018-aws |
+| 推論服務 | vLLM v0.24.0（CPU 後端），經 KServe RawDeployment 部署 |
+| 模型 | Qwen/Qwen2.5-0.5B-Instruct，max_model_len 2048 |
+| 預設資源 | requests 4 CPU / limits 6 CPU（Burstable） |
+
+### 1.1 拓撲（`make cpu-topology`，14:36 實測）
+
+```
+Model name:          AMD EPYC 9R14          ← AWS 客製的 Genoa
+Thread(s) per core:  1                      ← m7a 不開 SMT，1 vCPU = 1 實體核
+Core(s) per socket:  8
+L3 cache:            32 MiB (1 instance)
+CPUs sharing an L3:  0-7
+```
+
+- Genoa 的一個 CCX 就是 8 核共用 32 MiB L3。這台的 8 個 vCPU 剛好全在同一個 CCX 裡。
+- 所以在這個機型上，「同 CCX vs 跨 CCX」**沒有東西可以比**，`experiments-ccx.sh` 偵測到只有一組 L3，就直接結束了。
+- 要做這個比較，至少要 m7a.4xlarge（16 vCPU）。但目前 Spot 配額是 8 vCPU（提升到 16 的申請還在處理），所以先跳過。
+
+---
+
+## 2. 量測方法
+
+上午用筆電經 port-forward 壓測，下午發現幾個會讓數字失真的問題，`bench/lib.sh` 都改掉了：
+
+| 問題 | 改法 |
+|---|---|
+| 筆電網路（手機熱點）不穩，port-forward 會 timeout，延遲數字被網路污染 | 壓測工具改成在 k3s-server 上跑的 Kubernetes Job，直接打叢集內的 Service |
+| pod 重啟後前幾個請求很慢（編譯、cache 是空的） | 每個案例先跑 16 個請求暖機，結果丟掉 |
+| 手動取 `cpu.stat` 時混入閒置時間，throttling 被低估 | 只在壓測開始前、結束後各取一次，算差值 |
+| 不知道設定有沒有真的生效 | 每個案例記錄 QoS、`Cpus_allowed_list`、vLLM 實際綁的核、throttled 比例 |
+
+### 2.1 throttling 怎麼算
+
+```
+throttled 比例 = Δnr_throttled / Δnr_periods      （cgroup cpu.stat，壓測前後差值）
+```
+
+CFS 把時間切成 100 ms 的週期。`nr_periods` 是經過了幾個週期，`nr_throttled` 是其中幾個週期因為用完配額被暫停。
+
+### 2.2 看 Grafana 要注意的兩件事
+
+1. **儀表板是用 pod 名稱篩選的**。pod 重建後名稱會變（例如 `...-78449c779f-5mzq6` 變成 `...-57bc6784b6-hz78l`），要在上方的 pod 下拉選單切到新的 pod，才看得到新資料。
+2. **rate 視窗會把短的壓測抹平**。一輪 c=8、40 個請求只跑三十幾秒，`rate(...[5m])` 會把它跟前後的閒置時間平均在一起，所以圖上的峰值會比實際低。
+   - 圖適合看趨勢、做前後對比（§3.4）。要精確的數字，改用 **cgroup `cpu.stat` 的前後差值**。
+
+---
+
+## 3. 第一階段：發現問題與應用層修正
+
+### 3.1 基準：預設設定（auto 綁核）
+
+![auto binding c=1..8](img/aws/10-bench-auto-binding.png)
+
+| 並發 | ok | tok/s | p50 (s) | p95 (s) | req/s |
+|---|---|---|---|---|---|
+| 1 | 40 | 21.33 | 5.914 | 6.725 | 0.167 |
+| 2 | 40 | 41.66 | 6.134 | 6.825 | 0.325 |
+| 4 | 40 | 80.96 | 6.199 | 6.634 | 0.633 |
+| 8 | 40 | 150.65 | 6.754 | 7.048 | 1.177 |
+
+- 吞吐量幾乎隨並發線性成長，這是 continuous batching 的效果。
+- 但 c=8 的 p50 從 5.9 s 漲到 6.75 s，表示有東西在拖。
+
+vLLM 自己的 log 也對得上：單一請求時生成速度約 22 tok/s。
+
+![vLLM engine log](img/aws/11-vllm-engine-logs.png)
+
+### 3.2 發現 throttling
+
+壓測期間 Grafana 的 CPU Throttling 面板：
+
+![throttling 約 90%](img/aws/12-grafana-throttling-before.png)
+
+- CPU Usage 爬到接近 6（剛好是 limit），**throttling 維持在 90% 以上**。
+- 這裡的 throttling = `nr_throttled / nr_periods`。在 CFS 的每個 100 ms 週期裡，有 9 成的週期 container 把配額用完、被暫停到下個週期。
+
+### 3.3 追根因
+
+**第一步：看 cgroup 原始計數**
+
+![cpu.stat 與 OMP 設定](img/aws/13-cpustat-and-omp-auto.png)
+
+- `nr_periods 15942`、`nr_throttled 4281`，從 pod 啟動累計到當時。
+  - 這包含大量閒置時間，所以平均只有 27%，壓測期間才是 90%。
+- log 裡 `VLLM_CPU_OMP_THREADS_BIND='auto'`。
+
+**第二步：看 vLLM 實際綁了哪些核**
+
+![core ids 0-6](img/aws/14-omp-core-ids.png)
+
+```
+local_rank=0, core ids=[0, 1, 2, 3, 4, 5, 6]
+reserved_cpus=[7]
+```
+
+**根因**：
+
+- vLLM 的 auto 模式看的是**節點**上的 CPU（8 顆），保留 1 顆給自己的 API server，剩下 7 顆跑 OpenMP。
+- 但 container 的 CPU limit 是 **6**。
+- CFS quota 限的是「CPU 時間」，不是「哪幾顆核」：
+  - 7 條執行緒同時忙，每 100 ms 會用掉 700 ms 的 CPU 時間。
+  - 配額只有 600 ms，所以每個週期都在約 86 ms 時被全部暫停，等下個週期。
+- OpenMP 的平行迴圈要等**最慢的那條執行緒**到達 barrier。任何一條被暫停，其他 6 條都得空等。
+
+這就是「limit 和執行緒數對不上」的經典問題。GCP 那邊沒出現，因為 GCP 的 CPU 一直穩在 4.00 核，配置不同。
+
+**第三步：修正**
+
+```bash
+kubectl -n llm patch isvc vllm-cpu --type=json -p='[
+  {"op":"replace","path":"/spec/predictor/model/env/3/value","value":"0-5"}]'
+```
+
+`VLLM_CPU_OMP_THREADS_BIND=0-5` 讓 OpenMP 只用 6 條執行緒，跟 limit 一致。
+
+### 3.4 應用層修正：綁 6 條執行緒
+
+| 測試 | 並發 | tok/s | p50 (s) | p95 (s) | 跟 auto 比 |
+|---|---|---|---|---|---|
+| auto（修正前） | 8 | 150.65 | 6.754 | 7.048 | — |
+| bind 0-5，重啟後第一次 | 8 | 165.16 | 5.854 | 7.398 | +9.6% |
+| bind 0-5，第二次 | 8 | **179.01** | **5.690** | **5.967** | **+18.8%** |
+
+![bind 0-5 第一次](img/aws/15-bench-bind-0-5.png)
+![bind 0-5 第二次](img/aws/18-bench-bind-0-5-rerun.png)
+
+**Grafana 前後對比**（同一個面板、同樣的 15 分鐘視窗）：
+
+![Grafana 修正前後對比](img/aws/20-grafana-before-after.png)
+
+| | 修正前（auto，7 條執行緒） | 修正後（bind 0-5，6 條執行緒） |
+|---|---|---|
+| CPU Throttling（圖上） | 壓測期間整段 **90% 以上** | 峰值約 **25%** |
+| CPU Usage | 爬到貼著 limit 6 | 約 0.9 |
+| 壓測長度 | c=1→2→4→8 連跑約 10 分鐘 | 兩輪 c=8，每輪約半分鐘 |
+
+讀圖要注意：
+
+> **更正（下午實測後補上）**：右圖的 25% 是假象，不能拿來證明 throttling 解決了。
+>
+> - 修正後的壓測只有半分鐘，Grafana 的 5 分鐘 rate 視窗把它和前後的閒置時間平均在一起，所以 throttling 和 CPU 用量（0.9 核）都被大幅稀釋。
+> - 下午的腳本只在壓測期間取 `cpu.stat` 差值。**同樣的 bind 0-5 設定，壓測期間的 throttling 是 79–89%**（§4.2 的 A、B）。
+> - 所以上午的修正是對的方向（執行緒數不該超過 limit），但只綁 6 條還不夠：API server、tokenizer 這些程序也在同一個 container 裡搶這 6 核的配額。
+>
+> 這張圖留在這裡，是當作「短壓測不要看 Grafana rate」的實例。
+
+修正前的左圖是可信的：那次壓測連跑約 10 分鐘，rate 視窗內幾乎都是負載，CPU 用量一直貼著 limit，九成的 CFS 週期被暫停。
+
+**為什麼第一次比較慢**：重啟後的暖機效應。
+
+- PyTorch inductor 會對還沒編譯過的形狀做編譯，prefix cache 是空的，記憶體配置也還沒穩定。
+- 第一次 p95 7.398 s 甚至比修正前還高，就是被前幾個冷請求拉高的。
+- 所以 `bench/lib.sh` 現在每次量測前都先跑 16 個請求暖機，結果丟掉不算。
+
+**修正後還有沒有 throttling**：有，而且比當時以為的多。
+
+- 上午手動取 `cpu.stat` 差值：(1309 − 560) / (7051 − 4679) = 749 / 2372 = 31.6%。但這兩次取值之間有大段閒置時間，閒置時 throttle 次數幾乎為零，把比例拉低了。
+- 下午只在壓測期間取差值，同樣設定是 **79–89%**（§4.2）。
+- 原因：API server 程序（HTTP、tokenize）也在同一個 container 裡，和 6 條 OMP 執行緒一起搶 6 核的配額。
+- 也就是說，**上午 150.65 → 179.01 的進步有一部分是量測誤差**：下午同樣設定只跑出 162.23（§4.2 的 A），同設定跑兩次就差了約 10%。
+
+---
+
+## 4. 第二階段：kubelet 層修正（CPU Manager）
+
+### 4.1 實驗設計
+
+§3 的修正是在「應用層」把執行緒數和 limit 對齊。這一節驗證「kubelet 層」的做法：
+
+- **CPU Manager static policy**：
+  - Guaranteed QoS（requests = limits，且是整數）的 pod 會拿到**獨佔的核**，用 cpuset 綁死，不和別人共用。
+  - 理論上鄰居再吵也不會影響它。
+- **CCX（Core Complex）**：
+  - AMD EPYC 把核分成好幾組，每組共用一塊 L3 cache。
+  - 執行緒放在同一個 CCX 裡，L3 命中率比較高；跨 CCX 要經過 Infinity Fabric，延遲比較高。
+
+| 案例 | CPU Manager | QoS | 綁核 | 鄰居 |
+|---|---|---|---|---|
+| A | none | Burstable 4/6 | 0-5 | 安靜 |
+| B | none | Burstable 4/6 | 0-5 | 吵（stress-ng） |
+| C | static | Guaranteed 6/6 | auto | 吵 |
+| D | static | Guaranteed 6/6 | auto | 安靜 |
+
+**預期**：B 比 A 慢很多（共享核被搶），C 和 D 差不多（獨佔核不受影響）。
+
+```bash
+make cpu-topology                 # 先看 L3 分組，存到 bench/results/topology-<日期>.txt
+./bench/experiments-cpumanager.sh # A→D 約 45–60 分鐘
+make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會直接說明並結束
+```
+
+結果在 §4.2。
+
+### 4.2 結果（14:49–15:03 實測）
+
+設定：c=8、每個案例 80 個請求、先暖機 16 個請求不算。壓測工具是跑在 k3s-server 上的 Job，不經過筆電網路。throttled 是**只在壓測期間**取 `cpu.stat` 差值算出來的。
+
+| 案例 | Policy | QoS | 實際 cpuset | OMP 執行緒 | 鄰居 | tok/s | p50 (s) | p95 (s) | throttled |
+|---|---|---|---|---|---|---|---|---|---|
+| A | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 安靜 | 162.23 | 6.367 | 6.484 | 89.0% |
+| B | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 吵 | 172.20 | 5.972 | 6.049 | 79.2% |
+| C | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 吵 | 208.94 | 4.881 | 5.060 | 29.3% |
+| D | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 安靜 | **212.15** | **4.818** | **4.881** | **28.2%** |
+
+80 個請求全部成功，4 個案例都沒有錯誤。
+
+![A、B：policy none](img/aws/21-cpumanager-A-B.png)
+![C、D：policy static](img/aws/22-cpumanager-C-D.png)
+
+每個案例下面那行是腳本記錄的狀態：`標籤|設定|QoS|Cpus_allowed_list|OMP 核心|throttled 比例`。
+
+**結果 1：static + Guaranteed 大勝。**
+
+- D 對 A：吞吐量 **+30.8%**，p50 **−24.3%**，p95 **−24.7%**。
+- C 對 B（都有吵鄰居）：吞吐量 +21.3%。
+- throttling 從 79–89% 降到 28–29%。
+
+**為什麼**：關鍵在 cpuset 改變了 vLLM「看到」的 CPU 數量。
+
+1. policy none 時，pod 的 `Cpus_allowed_list` 是 **0-7**，vLLM 以為自己有 8 顆核可用。我們手動綁了 6 條 OMP 執行緒，但 API server 程序還要用 CPU，總需求超過 limit 6，每個 CFS 週期都被暫停。
+2. static policy 時，kubelet 給 Guaranteed pod **獨佔的 1-6**（CPU 0 是 `reserved-cpus`，留給系統和 k3s）。vLLM 的 auto 模式看到只有 6 顆，自己切成「**5 條 OMP 推論執行緒（1–5）+ 1 顆（6）給 API server**」。總需求剛好塞進配額，throttling 大幅下降。
+3. 獨佔核也代表其他 pod 不會被排到 1-6，OMP 執行緒不會被搬來搬去，L1/L2 cache 比較熱。
+
+**結果 2：吵鄰居在這兩種設定下都沒造成明顯影響。**
+
+- C 對 D 只差 1.5%，符合「獨佔核不受鄰居影響」的預期。
+- 但 **B 也沒有比 A 慢，反而快了 6%**，這跟預期（B 會慢很多）不符。原因：
+  - 鄰居 `stress-ng` 開 6 個 worker，但 `requests` 只有 **100m**。vLLM 的 requests 是 4 CPU。
+  - CPU 不夠分時，Linux CFS 按 `cpu.weight`（由 requests 換算）分配，比例大約 4000 : 100，vLLM 幾乎拿到它要的全部 CPU。
+  - 所以在 policy none 下，**requests 已經在保護 vLLM**。真正拖慢它的是自己的 limit 造成的 throttling，不是鄰居。
+  - B 比 A 快的 6% 落在量測誤差內：上午同樣是 A 的設定跑出 179.01，下午只有 162.23。
+- **要讓吵鄰居真的影響 policy none 的 pod**，鄰居的 requests 要接近對方（例如也是 4 CPU）。這是下一輪可以補的實驗。
+
+**結果 3：CPU 0 的保留是有作用的。** D 的 cpuset 是 1-6 而不是 0-5，表示 `reserved-cpus=0` 生效，系統程序、kubelet、kube-proxy 和網路中斷不會跟推論執行緒搶同一顆核。
+
+**代價**：
+
+- Guaranteed 要求 requests = limits，這 6 顆核就算閒置也不能給別人用，節點的裝箱密度下降。
+- 切換 policy 要 drain 節點，而且要刪掉 kubelet 的 `cpu_manager_state`，所以只適合在節點建立時就決定好，不適合線上頻繁切換。
+- 適合：延遲敏感、CPU 密集、長時間佔用的工作負載，像推論服務。不適合：大量小型、突發性的服務。
+
+**每百萬 token 成本**（同 §7.1 的配置，每小時 US\$0.5874）：
+
+| 設定 | tok/s | 每 1M token |
+|---|---|---|
+| 上午：auto 綁核 | 150.65 | 約 US\$1.08 |
+| 下午 A：Burstable + bind 0-5 | 162.23 | 約 US\$1.01 |
+| 下午 D：static + Guaranteed | 212.15 | **約 US\$0.77** |
+
+同樣的機器、同樣的錢，只改 kubelet 的 CPU 分配方式，每百萬 token 便宜約 24%。
+
+---
+
+## 5. 跟 GCP 比
+
+| 環境 | 機型 | c=8 tok/s | p50 (s) |
+|---|---|---|---|
+| GCP（之前） | C3D（AMD Genoa） | 180.52 | 5.653 |
+| AWS（上午，bind 0-5） | m7a.2xlarge（AMD Genoa） | 179.01 | 5.690 |
+| AWS（下午，static + Guaranteed） | m7a.2xlarge（AMD Genoa） | **212.15** | **4.818** |
+
+上午修正後和 GCP 差不多（差 0.8%）。下午改用 CPU Manager 後，比 GCP 高 17.5%。**同一套 manifest 換雲端效能可以重現，前提是 CPU 設定要和節點對齊。**
+
+---
+
+## 6. CCX（L3 拓撲）實驗：這個機型做不了
+
+- 原本的設計：同樣 4 條執行緒，放在同一個 CCX 和分散到兩個 CCX，比較 L3 命中率對推論速度的影響。
+- §1.1 的拓撲顯示 m7a.2xlarge 的 8 個 vCPU 全在同一個 CCX，`experiments-ccx.sh` 偵測到只有一組 L3，就直接結束。
+- 要做這個比較至少要 m7a.4xlarge（16 vCPU）。目前 Spot 配額是 8 vCPU，提升申請還在處理。
+
+---
+
+## 7. 成本
+
+### 7.1 每百萬 token
+
+dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
+
+```
+每小時 = 0.29946 + 0.2447 + 2 × 0.0216 = 0.5874 USD
+每小時 token = 179.01 × 3600 = 644,436
+每 1M token = 0.5874 / 0.644436 ≈ US$0.91
+```
+
+| 情境 | 每小時 | 每 1M token |
+|---|---|---|
+| 現在的配置（agent Spot） | US\$0.587 | 約 US\$0.91 |
+| 全部 On-Demand | US\$0.942 | 約 US\$1.46 |
+
+**這個數字的前提與漏算**：
+
+- 假設 **100% 使用率**。實際上沒流量時也在付錢，使用率 30% 時成本約變 3 倍。
+- 沒算 public IPv4（每個 US\$0.005/h）、EBS、跨 AZ 流量、CloudWatch。
+- `cost_per_token.py --spot-scope agents` 就是照這個配置算的；`--spot-scope all` 是假設全部都用 Spot。
+
+---
+
+## 8. 學到的
+
+1. **「limit 和執行緒數要對齊」**
+   - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
+   - 平行運算要等最慢的那條，所以損失被放大。
+   - 應用層手動綁核只解決一半；**CPU Manager static + Guaranteed** 讓應用看到正確的 CPU 數量，才真正解決：throttling 89% → 28%，吞吐量 +31%。
+2. **requests 和 limits 的作用不一樣**：requests 決定 CPU 不夠分時的權重（保護你不被鄰居搶），limits 決定你最多能用多少（用太多會被 throttle）。這次真正傷效能的是自己的 limit，不是鄰居。
+3. **先看硬體拓撲再設計實驗**：m7a.2xlarge 的 8 個 vCPU 都是實體核、共用一塊 L3，所以「跨 CCX」在這個機型上根本不存在。
+4. **量測紀律**：
+   - 暖機要丟掉。
+   - 短測不要信 Grafana 的 rate，用計數器差值，而且只取負載期間（上午的 31.6% 和 Grafana 的 25% 都因為混入閒置時間而偏低）。
+   - 壓測工具放在叢集內，排除網路抖動。
+   - 同一條件跑兩次以上：同樣設定上午 179、下午 162，差了 10%。
+5. **用成本講效能**：同機器、同價錢，每百萬 token US\$1.01 → US\$0.77。
+
+一分鐘摘要（STAR）：
+
+> **S**：把一套原本跑在 GCP 的 LLM 推論 lab 用 Terraform 搬到 AWS，基準測試發現吞吐量比 GCP 低約 17%。
+> **T**：找出原因並修正，要能用數據證明。
+> **A**：Grafana 顯示 CPU throttling 約 90%。看 cgroup `cpu.stat` 確認是 CFS quota。再看 vLLM log，發現它自動開了 7 條 OpenMP 執行緒，但 container limit 是 6。先在應用層把綁核改成 6 條，但只在負載期間量測後發現 throttling 仍有 79–89%。根本原因是 pod 看得到整台 8 顆核，算錯了自己能用多少。改開 kubelet CPU Manager static policy + Guaranteed QoS，讓 pod 拿到 6 顆獨佔核。量測腳本也改成：叢集內壓測、暖機不算、只取負載期間的計數器差值。
+> **R**：吞吐量從同時段 Burstable 的 162.23 提升到 212.15 tok/s（+31%），p50 從 6.37 降到 4.82 秒，throttling 從 89% 降到 28%，比 GCP 的 180.52 高 17.5%。每百萬 token 成本從約 US\$1.01 降到 US\$0.77。
+
+---
+
+## 9. 還沒做的
+
+- [x] CPU Manager static vs none（§4）。
+- [ ] 用 AMD uProf / `perf` 做 profiling：看 vLLM 的熱點函式、IPC、cache miss，確認瓶頸是計算還是記憶體頻寬。
+- [ ] CCX 實驗：需要 m7a.4xlarge 以上（等 Spot 配額）。
+- [ ] 吵鄰居實驗加強：鄰居 requests 拉到 4 CPU，驗證 policy none 下的干擾。
+- [ ] Burstable 下試 `VLLM_CPU_OMP_THREADS_BIND=0-4`，對照 static 的「5+1」是不是同樣效果。
+- [ ] 同一套測試換 Intel（m7i）和 Graviton（m7g），比較每百萬 token 成本。

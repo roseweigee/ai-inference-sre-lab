@@ -1,0 +1,32 @@
+# kyverno test policy/kyverno/tests  — runs offline, no cluster needed (make policy-test, and in CI).
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: platform-standards
+policies:
+  - ../policies/10-require-requests-limits.yaml
+  - ../policies/20-require-probes.yaml
+  - ../policies/30-disallow-root.yaml
+  - ../policies/40-restrict-image-registries.yaml
+  - ../policies/50-require-labels.yaml
+  - ../policies/60-generate-namespace-defaults.yaml
+resources:
+  - deployments.yaml
+  - namespaces.yaml
+results:
+  # the compliant deployment passes every rule
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-requests-limits, resources: [team-a/good], result: pass}
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-probes, resources: [team-a/good], result: pass}
+  - {isValidatingPolicy: true, kind: Deployment, policy: disallow-root, resources: [team-a/good], result: pass}
+  - {isValidatingPolicy: true, kind: Deployment, policy: restrict-image-registries, resources: [team-a/good], result: pass}
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-labels, resources: [team-a/good], result: pass}
+  # each broken deployment fails the rule it breaks
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-requests-limits, resources: [team-a/no-resources, team-a/cpu-only], result: fail}
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-probes, resources: [team-a/no-probes], result: fail}
+  - {isValidatingPolicy: true, kind: Deployment, policy: disallow-root, resources: [team-a/runs-as-root, team-a/privileged], result: fail}
+  - {isValidatingPolicy: true, kind: Deployment, policy: restrict-image-registries, resources: [team-a/dockerhub-latest, team-a/untagged], result: fail}
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-labels, resources: [team-a/no-team-label], result: fail}
+  # platform namespaces are out of scope
+  - {isValidatingPolicy: true, kind: Deployment, policy: require-requests-limits, resources: [kube-system/platform-ns], result: skip}
+  # a new team namespace gets its quota and limit range
+  - {isGeneratingPolicy: true, kind: Namespace, policy: generate-namespace-defaults, resources: [team-a], generatedResource: generated-defaults.yaml, result: pass}

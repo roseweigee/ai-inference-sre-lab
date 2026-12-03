@@ -137,3 +137,20 @@ experiments-blocktime:
 
 pgbench:
 	./bench/pgbench-experiments.sh
+
+# ---------- platform standards as Kyverno policies (docs/labs/KYVERNO-POLICY.zh-TW.md) ----------
+# policy-test needs only the kyverno CLI (brew install kyverno); policy-kind needs kind + helm + Docker.
+POLICY_KUBECONFIG := $(HOME)/.kube/kind-policy-lab
+.PHONY: policy-test policy-kind policy-kind-down policy-e2e
+policy-test:
+	kyverno test policy/kyverno/tests
+
+policy-kind:
+	KUBECONFIG=$(POLICY_KUBECONFIG) kind create cluster --name policy-lab 2>/dev/null || true
+	KUBECONFIG=$(POLICY_KUBECONFIG) policy/kyverno/e2e.sh
+
+policy-kind-down:
+	KUBECONFIG=$(POLICY_KUBECONFIG) kind delete cluster --name policy-lab
+
+policy-e2e:   # against the lab cluster in ./kubeconfig
+	policy/kyverno/e2e.sh

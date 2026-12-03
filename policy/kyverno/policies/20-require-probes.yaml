@@ -1,0 +1,31 @@
+# Long-running workloads must say when they are ready and when they are stuck.
+# Why: without a readiness probe a rolling update sends traffic to pods that are still starting; without a
+# liveness probe a hung process stays "Running" forever. (The 24-item audit at Compal ended with probes on
+# 100% of business services.) Jobs and CronJobs are not checked: they finish on their own.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-probes
+  annotations:
+    policies.kyverno.io/title: Require readiness and liveness probes
+spec:
+  validationActions: [Audit]
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: "!(request.namespace in ['kube-system','kube-public','kube-node-lease','kyverno','cert-manager','kserve','monitoring','vault','local-path-storage'])"
+    - name: not-a-job-pod
+      expression: "!object.metadata.?ownerReferences.orValue([]).exists(o, o.kind == 'Job')"
+  validations:
+    - expression: "object.spec.containers.all(c, has(c.readinessProbe) && has(c.livenessProbe))"
+      messageExpression: >-
+        'every container needs a readinessProbe and a livenessProbe; missing in: ' +
+        object.spec.containers.filter(c, !(has(c.readinessProbe) && has(c.livenessProbe))).map(c, c.name).join(', ')

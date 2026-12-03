@@ -1,0 +1,39 @@
+# Images come only from approved registries, with a fixed tag (never :latest or no tag).
+# Why: in an air-gapped bank every image goes through the internal Quay registry, which is scanned and
+# mirrored (oc-mirror); an image from anywhere else either cannot be pulled or skipped the scan. A fixed
+# tag makes rollbacks mean something: ':latest' today is not ':latest' tomorrow.
+# The allow-list below is the lab's; at a bank it would be the single internal registry.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    policies.kyverno.io/title: Approved registries and pinned tags only
+spec:
+  validationActions: [Audit]
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: "!(request.namespace in ['kube-system','kube-public','kube-node-lease','kyverno','cert-manager','kserve','monitoring','vault','local-path-storage'])"
+  variables:
+    - name: allowed
+      expression: "['registry.internal.example/', 'quay.io/', 'ghcr.io/', 'docker.io/vllm/', 'public.ecr.aws/']"
+    - name: images
+      expression: "(object.spec.containers + object.spec.?initContainers.orValue([])).map(c, c.image)"
+  validations:
+    - expression: "variables.images.all(i, variables.allowed.exists(r, i.startsWith(r)))"
+      messageExpression: >-
+        'images must come from: ' + variables.allowed.join(' ') + ' (not allowed: ' +
+        variables.images.filter(i, !variables.allowed.exists(r, i.startsWith(r))).join(', ') + ')'
+    - expression: >-
+        variables.images.all(i, i.contains('@sha256:') ||
+          (i.split('/')[i.split('/').size() - 1].contains(':') && !i.endsWith(':latest')))
+      message: "pin every image to a tag or digest; ':latest' and untagged images are not allowed"

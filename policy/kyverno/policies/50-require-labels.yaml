@@ -1,0 +1,26 @@
+# Every workload says what it is and who owns it.
+# Why: at 3 a.m. the on-call engineer needs to know whom to call; cost reports group spend by team.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-labels
+  annotations:
+    policies.kyverno.io/title: Require app.kubernetes.io/name and team labels
+spec:
+  validationActions: [Audit]
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: "!(request.namespace in ['kube-system','kube-public','kube-node-lease','kyverno','cert-manager','kserve','monitoring','vault','local-path-storage'])"
+  validations:
+    - expression: >-
+        ['app.kubernetes.io/name', 'team'].all(l, l in object.metadata.?labels.orValue({}))
+      message: "pod template needs the labels app.kubernetes.io/name and team"

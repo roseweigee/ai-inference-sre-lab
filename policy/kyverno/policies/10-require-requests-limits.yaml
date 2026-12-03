@@ -1,0 +1,36 @@
+# Every container states what it needs (requests) and the most memory it may use (limit).
+# Why: the scheduler places pods by requests; a container without them can land on a full node and an
+# OOM there takes neighbours down (the 3-day SMS outage at the bank). CPU *limits* are deliberately not
+# required: a CPU limit is a CFS quota, and docs/labs/AMD-EPYC-CPU-TUNING.zh-TW.md shows what a quota that
+# does not match the workload's threads costs (98.5% throttling). Teams that want Guaranteed QoS set it.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-requests-limits
+  annotations:
+    policies.kyverno.io/title: Require CPU/memory requests and a memory limit
+spec:
+  validationActions: [Audit]          # start by reporting; make kyverno-enforce switches to Deny
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: "!(request.namespace in ['kube-system','kube-public','kube-node-lease','kyverno','cert-manager','kserve','monitoring','vault','local-path-storage'])"
+  validations:
+    - expression: >-
+        object.spec.containers.all(c,
+          has(c.resources) && has(c.resources.requests) &&
+          'cpu' in c.resources.requests && 'memory' in c.resources.requests &&
+          has(c.resources.limits) && 'memory' in c.resources.limits)
+      messageExpression: >-
+        'every container needs resources.requests.cpu, resources.requests.memory and resources.limits.memory; missing in: ' +
+        object.spec.containers.filter(c, !(has(c.resources) && has(c.resources.requests) &&
+          'cpu' in c.resources.requests && 'memory' in c.resources.requests &&
+          has(c.resources.limits) && 'memory' in c.resources.limits)).map(c, c.name).join(', ')

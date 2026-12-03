@@ -1,0 +1,49 @@
+# Every new team namespace gets a ResourceQuota and a LimitRange at birth.
+# Why: the Compal audit found namespaces with no quota at all (fixed by hand for 27 of them). Generating
+# them makes the standard the default instead of a checklist item. The LimitRange fills in default
+# requests and a memory limit, so a pod that forgets them still gets sane values; the quota caps the
+# namespace as a whole.
+apiVersion: policies.kyverno.io/v1
+kind: GeneratingPolicy
+metadata:
+  name: generate-namespace-defaults
+  annotations:
+    policies.kyverno.io/title: Default ResourceQuota and LimitRange for new namespaces
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [namespaces]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: "!(object.metadata.name in ['kube-system','kube-public','kube-node-lease','kyverno','cert-manager','kserve','monitoring','vault','local-path-storage']) && object.metadata.name != 'default'"
+  variables:
+    - name: ns
+      expression: "object.metadata.name"
+    - name: defaults
+      expression: >-
+        [
+          {
+            "apiVersion": dyn("v1"),
+            "kind": dyn("ResourceQuota"),
+            "metadata": dyn({"name": "default-quota", "namespace": string(variables.ns)}),
+            "spec": dyn({"hard": {
+              "requests.cpu": "8", "requests.memory": "16Gi",
+              "limits.memory": "32Gi", "pods": "50"
+            }})
+          },
+          {
+            "apiVersion": dyn("v1"),
+            "kind": dyn("LimitRange"),
+            "metadata": dyn({"name": "default-limits", "namespace": string(variables.ns)}),
+            "spec": dyn({"limits": [{
+              "type": "Container",
+              "defaultRequest": {"cpu": "100m", "memory": "128Mi"},
+              "default": {"memory": "512Mi"}
+            }]})
+          }
+        ]
+  generate:
+    - expression: generator.Apply(variables.ns, variables.defaults)

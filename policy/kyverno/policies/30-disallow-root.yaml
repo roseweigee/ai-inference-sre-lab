@@ -1,0 +1,36 @@
+# Containers run as a non-root user, cannot gain more privileges, and are never privileged.
+# Why: a container escape from a root process is root on the node. OpenShift enforces this by default
+# with the restricted SCC; on plain Kubernetes nothing does unless a policy like this one is in place.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-root
+  annotations:
+    policies.kyverno.io/title: Run as non-root, no privilege escalation, not privileged
+spec:
+  validationActions: [Audit]
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: "!(request.namespace in ['kube-system','kube-public','kube-node-lease','kyverno','cert-manager','kserve','monitoring','vault','local-path-storage'])"
+  variables:
+    - name: podNonRoot
+      expression: "object.spec.?securityContext.?runAsNonRoot.orValue(false)"
+  validations:
+    - expression: >-
+        object.spec.containers.all(c, c.?securityContext.?runAsNonRoot.orValue(variables.podNonRoot) == true)
+      message: "set securityContext.runAsNonRoot: true on the pod or on every container"
+    - expression: >-
+        object.spec.containers.all(c, c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false)
+      message: "set securityContext.allowPrivilegeEscalation: false on every container"
+    - expression: >-
+        object.spec.containers.all(c, c.?securityContext.?privileged.orValue(false) == false)
+      message: "privileged containers are not allowed"

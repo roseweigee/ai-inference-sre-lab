@@ -1,0 +1,42 @@
+name: policy
+
+# Platform standards as code: the Kyverno policies are unit-tested offline on every change, then installed
+# on a throwaway kind cluster where every broken deployment must be rejected by the admission webhook.
+
+on:
+  pull_request:
+    paths: ["policy/**", ".github/workflows/policy.yml"]
+  push:
+    branches: [main]
+    paths: ["policy/**", ".github/workflows/policy.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KYVERNO_CLI_VERSION: v1.20.0
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the kyverno CLI
+        run: |
+          curl -sSL "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_CLI_VERSION}/kyverno-cli_${KYVERNO_CLI_VERSION}_linux_x86_64.tar.gz" | tar xz kyverno
+          sudo mv kyverno /usr/local/bin/
+          kyverno version
+      - name: kyverno test
+        run: kyverno test policy/kyverno/tests
+
+  e2e:
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+        with: { cluster_name: policy-lab }
+      - uses: azure/setup-helm@v4
+      - name: Install Kyverno and check admission
+        run: policy/kyverno/e2e.sh

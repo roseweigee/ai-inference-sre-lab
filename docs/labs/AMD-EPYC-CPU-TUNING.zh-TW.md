@@ -24,7 +24,7 @@ vLLM 在 CPU 上做推論時，用 OpenMP 開多條執行緒平行計算。Kuber
 1. **發現**：c=8 壓測時 Grafana 顯示 throttling 約 90%。vLLM 自動開了 7 條執行緒，但 limit 只有 6。
 2. **應用層修正**：手動綁 6 條，吞吐量 150.65 → 179.01 tok/s。但改進量測方法後發現 throttling 仍有 79–98.5%，治標不治本。
 3. **kubelet 層修正**：開 CPU Manager static policy + Guaranteed QoS，pod 拿到 6 顆獨佔核。vLLM 看到正確的 CPU 數量，自己切成「5 條推論執行緒 + 1 顆給 API server」。throttling 降到 **28–36%**（短測 28%，持續 8 分鐘 36%），連續壓測 8 分鐘的吞吐量 **213.05 tok/s**，比同樣條件下的應用層修正（179.79）高 **18.5%**。
-4. **Profiling（perf + flame graph）**：修正後 vLLM pod 用了 5.97 顆 CPU，仍頂在配額 6；其中約 24% 花在 OpenMP 執行緒空轉（整台 11.5%）和 `sched_yield` 忙等（6.9%），而不是計算。這是剩下 35.7% throttling 的可能來源，下一步用 `KMP_BLOCKTIME` 實驗驗證（§5）。
+4. **Profiling（perf + flame graph）**：修正後 vLLM pod 用了 5.97 顆 CPU，仍頂在配額 6；其中約 24% 花在 OpenMP 執行緒空轉（整台 11.5%）和 `sched_yield` 忙等（6.9%），而不是計算。`KMP_BLOCKTIME` 實驗證實這是剩下 35.7% throttling 的主要來源：關掉空轉後 throttling 降到 0，但吞吐量反而少 12%，所以這 36% 不是瓶頸（§5.6）。
 
 ---
 
@@ -393,11 +393,16 @@ IPC 1.18 不算高，但這是整台平均，裡面有 18% 的時間在空轉，
 
 把「OMP 空轉」和「`sched_yield` 忙等」加起來：11.5% + 6.9% ≈ **18% 的整台 CPU，約 1.44 顆，等於 pod 配額的 24% 拿去「等」而不是「算」**。
 
+![空轉怎麼變成 throttling：示意時間軸與實測配額分配](img/aws/27-spin-vs-quota.png)
+
+- 上半是**示意圖**：OpenMP 把一段計算平分給 5 條執行緒，每條做完要在 barrier 等最慢的那條，之後主執行緒還有一段 Python 序列工作。`KMP_BLOCKTIME=5` 時，先做完的執行緒原地空轉（橘色），空轉算 CPU 時間，會扣配額；`KMP_BLOCKTIME=0` 時改成睡覺（不扣配額），代價是下一段開始時要被喚醒（深色）。
+- 下半是**實測**：每 100 ms 週期的 600 ms 配額，pod 用掉約 597 ms；其中約 147 ms 是 OMP 空轉加 `sched_yield` 忙等。配額每個週期都被用滿，任何一點額外的 CPU 需求就會撞上上限、被 throttle。
+
 **1. OMP 空轉（11.5%）**
 - Intel OpenMP 的執行緒做完手上的工作後，不會馬上睡覺，而是先原地空轉 `KMP_BLOCKTIME` 毫秒，等下一批工作。Intel 的預設是 200 ms，vLLM 把它改成 **5 ms**（§5.1）。
 - 這樣做是為了延遲：LLM decode 每一步都是一連串很短的平行區段，執行緒如果每段之間都去睡覺，喚醒的成本會很高。
 - 代價是空轉也算 CPU 時間。這個 pod 是 Guaranteed，配額正好 6 顆，空轉燒掉的就是配額。5 ms 還在空轉 11.5%，代表平行區段之間的空檔大多不到 5 ms，執行緒幾乎從來沒睡著。
-- **這是假設**：「空轉燒掉配額 → 造成剩下的 throttling」。驗證方法是把 `KMP_BLOCKTIME` 改成 0 比較（`make experiments-blocktime`，§10）。
+- **這是假設**：「空轉燒掉配額 → 造成剩下的 throttling」。§5.6 用實驗驗證（結果：成立，但它不是瓶頸）。
 
 **2. `sched_yield` 忙等（6.9%）**
 - EngineCore 的堆疊是 `builtin_next` → `gen_iternext` → `os.sched_yield()` 和 `time.monotonic()`，是一個 Python 迴圈在反覆讓出 CPU、看時間。
@@ -408,7 +413,62 @@ IPC 1.18 不算高，但這是整台平均，裡面有 18% 的時間在空轉，
 - **大部分 elementwise kernel 走 AVX2**：`torch.backends.cpu.get_cpu_capability()` 回傳 `AVX512`，表示 PyTorch 整體選了 AVX-512；但 `where`、`fill`、`copy`、`mul`、`argmax` 這些 kernel 的符號是 `at::native::AVX2::...`，同時 `Sleef_finz_expf16_u10avx512f`（exp）又是 AVX-512。比較可能的解釋是 PyTorch 逐個 kernel 決定，有些 kernel 沒有 AVX-512 版本就退回 AVX2（推測，還沒對照原始碼）。這部分只占約 7%，就算全部換成 AVX-512 影響也有限。
 - **JIT 程式碼沒有符號**：占比最大的 34.5% 是執行期產生的機器碼，最可能是 oneDNN 的 brgemm GEMM kernel（同一份堆疊裡有 `dnnl::impl::cpu::x64::matmul::brgemm_matmul_t`）。設定 `ONEDNN_JIT_PROFILE=1` 讓 oneDNN 寫出 `/tmp/perf-<pid>.map` 才能解析；但容器有自己的 PID namespace，節點上的 perf 找不到容器裡的檔案，要把 map 檔以節點上的 PID 命名複製出來。
 
-### 5.6 量測的限制
+### 5.6 驗證：改 `KMP_BLOCKTIME`（`make experiments-blocktime`）
+
+**假設**：OpenMP 執行緒空轉在燒配額。讓執行緒做完就睡（`KMP_BLOCKTIME=0`），空轉應該消失、throttling 應該下降。吞吐量會不會上升不一定：睡著的執行緒要被喚醒，decode 每一步之間的空檔又很短，喚醒成本可能吃掉省下的配額。
+
+**第一個障礙：環境變數設了沒用。** 在 isvc 加 `KMP_BLOCKTIME=0` 後，讀 vLLM 原始碼（`vllm/utils/ompmultiprocessing.py`，`OMPProcessManager.configure_omp_envs`）才發現它在啟動 Worker 前直接寫死：
+
+```python
+# The time(milliseconds) that a thread should wait after
+# completing the execution of a parallel region, before sleeping.
+# A value of 5 masks thread underutilization.
+# Set to 1 when debugging thread utilization issues.
+envs_dict["KMP_BLOCKTIME"] = "5"
+```
+
+vLLM 的作者自己寫了：**5 ms 會掩蓋執行緒閒置**。這正是 §5.2 看到的現象：執行緒在等，但看起來在忙。
+
+**做法：不改 image，只換一個檔案。** 腳本從 pod 裡複製出這個檔案，只改那一行：
+
+```python
+envs_dict["KMP_BLOCKTIME"] = os.environ.get("VLLM_KMP_BLOCKTIME", "5")
+```
+
+存成 ConfigMap，用 `subPath` 掛回原路徑，只蓋掉這個檔案。沒設 `VLLM_KMP_BLOCKTIME` 時行為和原本完全一樣；拿掉掛載就還原。
+
+**第二個障礙：怎麼確認值真的生效。**
+
+- 一開始讀 `/proc/<Worker pid>/environ`，結果只看到 `OMP_NUM_THREADS=5`，看不到 `KMP_BLOCKTIME`。
+- 原因：`/proc/<pid>/environ` 是程序 **exec 時**的環境變數。Worker 若是 `fork()` 出來的，它用的是父程序記憶體裡的 `os.environ`（vLLM 剛寫進去的值），但 `/proc` 仍顯示父程序當初那份。
+- 改用 Intel OpenMP 的 `KMP_SETTINGS=1`：執行時初始化時，會把**實際採用的設定**印到 stderr（也就是 pod log）。log 裡出現 `KMP_BLOCKTIME='0'`，才開始量。
+
+**設計**：每個階段 c=8、400 個請求，前面都暖機；量吞吐量、延遲、只取負載期間的 throttling。
+
+**結果**（17:06–17:37，static + Guaranteed 6，c=8，每組 400 個請求）：
+
+| `KMP_BLOCKTIME` | tok/s | p50（秒） | p95（秒） | throttling | OpenMP 回報 |
+|---|---|---|---|---|---|
+| A：5（vLLM 預設，未改檔案） | **213.17** | **4.801** | **4.823** | 36.5% | — |
+| C：1 | 210.33 | 4.869 | 4.891 | 29.2% | `0 1` |
+| B：0（做完就睡） | 187.05 | 5.469 | 5.525 | **0.0%** | `0` |
+
+![KMP_BLOCKTIME 實驗結果](img/aws/28-blocktime-result.png)
+
+**解讀：假設的一半成立，另一半被推翻。**
+
+- **成立：空轉確實在燒配額。** 把空轉關掉（0），throttling 從 36.5% 直接降到 **0%**；改成 1 ms 降到 29.2%，方向一致。§5.5 剩下的 throttling 主要就是 OpenMP 空轉造成的。
+- **推翻：throttling 降低不代表變快。** 0 的吞吐量反而少 **12%**、p50 慢 0.67 秒。執行緒每段計算都要重新被喚醒，decode 每一步之間又只有很短的空檔，喚醒成本比被 throttle 還貴。
+- **所以 vLLM 預設的 5 ms 是對的取捨**：用一些空轉（和隨之而來的 throttling）換掉喚醒延遲。剩下的 36% throttling **不需要修**，它是這個取捨的副作用，不是瓶頸。
+- **給 SRE 的教訓**：throttling 是一個訊號，不是目標。§3–§4 的 98.5% 是真問題（執行緒數超過配額，計算被整批卡住，修掉後 +18.5%）；這裡的 36% 不是。分辨兩者要靠實驗，不能只看 Grafana 上的數字高低。
+
+**這次實驗的限制**：
+
+- 每組只跑一次。A 的 213.17 和下午連續 8 分鐘的 213.05（§4.2）幾乎一樣，所以機器狀態穩定；但 1 和 5 只差 1.3%，在雜訊範圍內，不能說 1 比較差。
+- 原本規劃的 A2（掛著改過的檔案、不設變數、應該等於 5）在 isvc 變 Ready 前就超時，沒有量到，所以「改檔案本身不影響效能」還沒有直接證明。B 和 C 的 throttling、吞吐量都隨設定改變，代表改的值確實有生效。
+- OpenMP 回報欄裡的 `0` 在 B、C 都出現，不只來自 Worker（API server、EngineCore 的 OpenMP 執行時也會印出自己的設定）。C 看到了 `1`，加上 B 的 throttling 降到 0，可以確認 Worker 有拿到設定的值。
+
+### 5.7 量測的限制
 
 - 只量了 30 秒、一個設定（static + Guaranteed）。修正前（auto、Burstable）的 profile 還沒量，所以還不能說「修正前空轉比較多」。
 - `perf record -a` 也會量到 perf 自己和其他系統程序，但合計只有 1.2%。
@@ -476,6 +536,8 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
    - 壓測工具放在叢集內，排除網路抖動。
    - 同一條件跑兩次以上：同樣設定，短測 162、連續 8 分鐘 180，短測容易失準。
 5. **用成本講效能**：同機器、同價錢，每百萬 token US\$0.91 → US\$0.77（−15%）。
+6. **throttling 是訊號，不是目標**：98.5% 的 throttling 是真瓶頸（修掉 +18.5%）；修正後剩下的 36% 是 OpenMP 空轉的副作用，硬把它降到 0 反而慢 12%（§5.6）。
+7. **讀原始碼比猜設定快**：`KMP_BLOCKTIME` 從外面設沒用，是讀 vLLM 原始碼才發現被寫死；驗證設定要問執行時本身（`KMP_SETTINGS`），不要只看 `/proc/<pid>/environ`。
 
 一分鐘摘要（STAR）：
 
@@ -490,7 +552,8 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 - [x] CPU Manager static vs none（§4）。
 - [x] 用 `perf` 做 profiling（§5，static + Guaranteed）。
-- [ ] `make experiments-blocktime`：vLLM 預設 `KMP_BLOCKTIME=5` vs `0`（A/B/A），看 throttling 和吞吐量。
+- [x] `make experiments-blocktime`（§5.6）：0 讓 throttling 歸零但吞吐量 −12%，vLLM 預設的 5 是對的。
+- [ ] blocktime 實驗補跑 A2（掛載改過的檔案但不設變數），並每組重複 3 次。
 - [ ] 修正前（auto、Burstable）也跑一次 profiling，比較兩邊的空轉比例。
 - [ ] 用 AMD uProf 只量 Worker 執行緒的 IPC、L3 miss，判斷 GEMM 是受限於計算還是記憶體頻寬。
 - [ ] `ONEDNN_JIT_PROFILE=1` 解析 JIT 符號；用 py-spy 確認 EngineCore 的忙等迴圈在哪個 Python 函式。

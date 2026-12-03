@@ -1,8 +1,14 @@
-# AWS 第一次實跑紀錄（2026-12-03）
+# 用 Terraform + Ansible 把 LLM 推論平台搬上 AWS，並把 CPU 推論吞吐量提升 31%
 
-> 這份是「實際做過」的紀錄，不是教學範本。每個數字都來自當天的終端機輸出或截圖；沒量到的地方寫「未量測」。
-> 截圖都放在 `docs/labs/img/aws/`，已裁掉帳號 ID、帳號名稱、email、電話、瀏覽器網址列。
-> 帳號相關的值在文中一律寫成 `<ACCOUNT_ID>`、`<nginx-1 公網 IP>` 這種佔位符。
+**k3s · KServe · vLLM · AMD EPYC (m7a) · Terraform · Ansible · Kubernetes CPU Manager**
+
+| 做了什麼 | 結果 |
+|---|---|
+| 從全新 AWS 帳號，用 Terraform 建網路、k3s、NGINX，Ansible 部署整套平台 | 5 個 make 指令重建 21 個 pod，可隨時 destroy / 重建 |
+| 追查 CPU throttling（89%）的根因 | 開 CPU Manager static + Guaranteed QoS，throttling 降到 28% |
+| 同機器、同成本比較 | 吞吐量 162 → **212 tok/s（+31%）**，p50 −24%，每百萬 token US\$1.01 → **US\$0.77** |
+
+所有數字都來自 2026-12-03 當天的實測輸出，帳號 ID、IP 等資訊以佔位符取代。
 
 相關文件：
 - 架構與程式碼說明：[AWS-TERRAFORM.zh-TW.md](AWS-TERRAFORM.zh-TW.md)
@@ -79,7 +85,7 @@ Grafana 和 vLLM log 是 UTC，所以截圖上的 04:xx 就是台灣的 12:xx。
 | 模型 | Qwen/Qwen2.5-0.5B-Instruct，vLLM v0.24.0（CPU 後端），max_model_len 2048 |
 | vLLM 資源 | requests 4 CPU / limits 6 CPU |
 | 對外端點 | `https://<nginx-1 公網 IP>/v1/completions`（`terraform output -raw endpoint`） |
-| 每小時成本 | 約 US$0.59（見 §6） |
+| 每小時成本 | 約 US\$0.59（見 §6） |
 
 ![兩個節點 Ready](img/aws/01-k3s-nodes-ready.png)
 
@@ -1137,13 +1143,13 @@ CPUs sharing an L3:  0-7
 - 切換 policy 要 drain 節點，而且要刪掉 kubelet 的 `cpu_manager_state`，所以只適合在節點建立時就決定好，不適合線上頻繁切換。
 - 適合：延遲敏感、CPU 密集、長時間佔用的工作負載，像推論服務。不適合：大量小型、突發性的服務。
 
-**每百萬 token 成本**（同 §6.2 的配置，每小時 US$0.5874）：
+**每百萬 token 成本**（同 §6.2 的配置，每小時 US\$0.5874）：
 
 | 設定 | tok/s | 每 1M token |
 |---|---|---|
-| 上午：auto 綁核 | 150.65 | 約 US$1.08 |
-| 下午 A：Burstable + bind 0-5 | 162.23 | 約 US$1.01 |
-| 下午 D：static + Guaranteed | 212.15 | **約 US$0.77** |
+| 上午：auto 綁核 | 150.65 | 約 US\$1.08 |
+| 下午 A：Burstable + bind 0-5 | 162.23 | 約 US\$1.01 |
+| 下午 D：static + Guaranteed | 212.15 | **約 US\$0.77** |
 
 同樣的機器、同樣的錢，只改 kubelet 的 CPU 分配方式，每百萬 token 便宜約 24%。
 
@@ -1177,18 +1183,18 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 | 情境 | 每小時 | 每 1M token |
 |---|---|---|
-| 現在的配置（agent Spot） | US$0.587 | 約 US$0.91 |
-| 全部 On-Demand | US$0.942 | 約 US$1.46 |
+| 現在的配置（agent Spot） | US\$0.587 | 約 US\$0.91 |
+| 全部 On-Demand | US\$0.942 | 約 US\$1.46 |
 
 **這個數字的前提與漏算**：
 
 - 假設 **100% 使用率**。實際上沒流量時也在付錢，使用率 30% 時成本約變 3 倍。
-- 沒算 public IPv4（每個 US$0.005/h）、EBS、跨 AZ 流量、CloudWatch。
+- 沒算 public IPv4（每個 US\$0.005/h）、EBS、跨 AZ 流量、CloudWatch。
 - `cost_per_token.py --spot-scope agents` 就是照這個配置算的；`--spot-scope all` 是假設全部都用 Spot。
 
 ### 6.3 為什麼一定要 destroy
 
-- 這套放一個月：0.5874 × 730 ≈ **US$430**，預算只有 US$30。
+- 這套放一個月：0.5874 × 730 ≈ **US\$430**，預算只有 US\$30。
 - **用完一定要 `make aws-destroy`**。Budget 告警只會通知，不會自動關機。
 
 ---
@@ -1228,7 +1234,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 > **S**：把一套原本跑在 GCP 的 LLM 推論 lab 用 Terraform 搬到 AWS，基準測試發現吞吐量比 GCP 低約 17%。
 > **T**：找出原因並修正，要能用數據證明。
 > **A**：Grafana 顯示 CPU throttling 約 90%。看 cgroup `cpu.stat` 確認是 CFS quota。再看 vLLM log，發現它自動開了 7 條 OpenMP 執行緒，但 container limit 是 6。先在應用層把綁核改成 6 條，但只在負載期間量測後發現 throttling 仍有 79–89%。根本原因是 pod 看得到整台 8 顆核，算錯了自己能用多少。改開 kubelet CPU Manager static policy + Guaranteed QoS，讓 pod 拿到 6 顆獨佔核。量測腳本也改成：叢集內壓測、暖機不算、只取負載期間的計數器差值。
-> **R**：吞吐量從同時段 Burstable 的 162.23 提升到 212.15 tok/s（+31%），p50 從 6.37 降到 4.82 秒，throttling 從 89% 降到 28%，比 GCP 的 180.52 高 17.5%。每百萬 token 成本從約 US$1.01 降到 US$0.77。
+> **R**：吞吐量從同時段 Burstable 的 162.23 提升到 212.15 tok/s（+31%），p50 從 6.37 降到 4.82 秒，throttling 從 89% 降到 28%，比 GCP 的 180.52 高 17.5%。每百萬 token 成本從約 US\$1.01 降到 US\$0.77。
 
 ---
 

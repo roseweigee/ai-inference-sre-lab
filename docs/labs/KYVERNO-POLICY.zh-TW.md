@@ -6,7 +6,7 @@
 |---|---|
 | 把仁寶 K8s 平台驗收時手動修的規格，寫成 6 條 Kyverno 政策 | requests/limits、probe、不能用 root、只准指定 registry 和固定 tag、必要標籤、新 namespace 自動帶 ResourceQuota + LimitRange |
 | 用 Kyverno CLI 離線測試 | 16 個測試全過：合規的部署通過、每個壞掉的部署被它違反的那條規則抓到、平台 namespace 被排除、新 namespace 產生預設配額 |
-| 端對端（本機 kind）與 CI | `make policy-kind` 實測：namespace 預設值自動產生，合規的部署被接受、壞掉的部署在 admission 時被拒絕；GitHub Actions 每次改政策都會跑一次 |
+| 端對端（本機 kind）與 CI | `make policy-kind` 實測：namespace 預設值自動產生，合規的部署被接受、8 個壞部署都被 Kyverno 在 admission 時拒絕；GitHub Actions 的 unit + e2e 兩個 job 也已通過（[run #2](https://github.com/roseweigee/ai-inference-sre-lab/actions/runs/47151988995)） |
 
 相關文件：[AMD EPYC 上的 CPU 調校](AMD-EPYC-CPU-TUNING.zh-TW.md)（為什麼這裡**不**強制 CPU limit）、[AWS 平台建置](AWS-PLATFORM.zh-TW.md)。
 
@@ -174,6 +174,12 @@ kubeconfig 寫在 `~/.kube/kind-policy-lab`，不會動到 AWS 叢集用的那�
 
 政策改壞了，PR 就過不了。這就是「policy as code」：規格有版本、有審查、有測試。
 
+第一次執行結果（2026-12-04，[run #2](https://github.com/roseweigee/ai-inference-sre-lab/actions/runs/47151988995)）：unit 9 秒、e2e 1 分 53 秒，兩個都通過。
+
+![GitHub Actions：policy workflow 的 unit 與 e2e 都通過](img/kyverno/ci-run-2.png)
+
+兩個黃色警告是 `actions/checkout@v4`、`azure/setup-helm` 這些 action 仍以 Node.js 20 為目標，GitHub 改用 Node.js 24 執行時的提醒，不影響結果；等這些 action 發布新版再升級。
+
 ## 5. 在真實組織裡怎麼導入
 
 直接開 Deny，第一天就會把所有團隊的部署擋掉。比較穩的順序：
@@ -196,7 +202,8 @@ kubeconfig 寫在 `~/.kube/kind-policy-lab`，不會動到 AWS 叢集用的那�
 
 ## 7. 限制與下一步
 
-- **端對端已在本機 kind 上跑過（2026-12-03 21:31）**：namespace 預設值有產生，2 個部署被接受、8 個被拒絕，`all checks passed`。
+- **三層驗證都已實際跑過**：離線測試在本機 Mac 上 16/16 通過（Kyverno CLI 1.20.0）；端對端在本機 kind 上通過；GitHub Actions 的 unit + e2e 通過（§4.3）。
+- **端對端第一次在本機 kind 上跑（2026-12-03 21:31）**：namespace 預設值有產生，2 個部署被接受、8 個被拒絕，`all checks passed`。
 - **那次結果裡有一個是假的「通過」**：`privileged` 那個測試部署同時設了 `privileged: true` 和 `allowPrivilegeEscalation: false`，這個組合 Kubernetes API server 自己就不接受（`The Deployment "privileged" is invalid`），根本還沒輪到 Kyverno。腳本只檢查「有沒有被拒絕」，所以沒發現。已修正兩處：測試部署改成只設 `privileged: true`；腳本改成被拒絕的原因必須是 `Policy ...`（來自 Kyverno），不是任何錯誤都算。修正後在 2026-12-04 00:21 重跑：10 個部署全部符合預期，8 個被拒絕的原因都是 `Policy ...`（Kyverno）。`privileged` 現在被 `disallow-root` 擋下，觸發的是 `allowPrivilegeEscalation` 那一條：Kubernetes 不允許 privileged 容器同時設 `allowPrivilegeEscalation: false`，所以 privileged 容器一定會先違反這一條，「不能 privileged」那條檢查實際上是第二道防線。
 - Helm chart 版本沒有固定（`KYVERNO_CHART_VERSION` 可以指定）；政策用的是 `policies.kyverno.io/v1`，Kyverno 1.17 之後的版本都支援。
 - registry 允許清單是 lab 用的；在銀行會是唯一一個內部 registry。

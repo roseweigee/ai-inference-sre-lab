@@ -12,3 +12,6 @@ infra/aws/**/terraform.tfvars
 infra/aws/**/backend.hcl
 infra/aws/**/tfplan
 docs/pdf/*.pdf
+bench/perf/out/**/*.data
+bench/perf/out/*.tgz
+bench/perf/out/

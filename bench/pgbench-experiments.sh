@@ -42,6 +42,8 @@ cpu_stat() {  # prints: nr_periods nr_throttled usage_usec
 }
 
 pgbench_job() {  # name timeout_s "pgbench args..."  → prints the job log
+  # The database name goes last. pgbench does not take it from -U: without it the name falls back to
+  # PGDATABASE, then PGUSER, then the login name, which is "root" in the postgres image (20:13 run).
   local name=$1 timeout=$2 args=$3
   kubectl -n "$PGNS" delete job "$name" --ignore-not-found >/dev/null
   kubectl -n "$PGNS" apply -f - >/dev/null <<EOF
@@ -60,7 +62,7 @@ spec:
       containers:
         - name: pgbench
           image: postgres:17-bookworm
-          command: ["sh", "-c", "pgbench -h postgres.${PGNS}.svc -U postgres ${args}"]
+          command: ["sh", "-c", "pgbench -h postgres.${PGNS}.svc -U postgres ${args} postgres"]
           env:
             - name: PGPASSWORD
               valueFrom: { secretKeyRef: { name: postgres, key: password } }

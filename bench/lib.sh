@@ -23,6 +23,25 @@ log() { echo "$(date '+%H:%M:%S') $*"; }
 # ---------- InferenceService changes ----------
 
 # env index 3 = VLLM_CPU_OMP_THREADS_BIND in k8s/kserve/vllm-isvc.yaml
+# A drain also evicts the KServe controller and cert-manager if they ran on the agent. Until they are
+# Ready again their admission webhooks have no endpoints and every `kubectl patch isvc` is rejected.
+wait_platform() {
+  local ns
+  for ns in cert-manager kserve; do
+    kubectl get ns "$ns" >/dev/null 2>&1 || continue
+    log "waiting for deployments in $ns"
+    kubectl -n "$ns" wait --for=condition=Available deploy --all --timeout=600s >/dev/null
+  done
+  # Available can flip before the webhook Service has an endpoint; give it up to 2 more minutes.
+  local _
+  for _ in $(seq 24); do
+    [ -n "$(kubectl -n kserve get endpoints kserve-webhook-server-service \
+            -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null)" ] && return 0
+    sleep 5
+  done
+  log "kserve webhook still has no endpoints"; return 1
+}
+
 set_bind_and_resources() {  # bind cpu_request cpu_limit mem_request mem_limit
   kubectl -n "$NS" patch isvc "$ISVC" --type=json -p "[
     {\"op\":\"replace\",\"path\":\"/spec/predictor/containers/0/env/3/value\",\"value\":\"$1\"},

@@ -35,6 +35,7 @@ policy() {  # none|static
   log "switching kubelet CPU Manager policy to $1 (drains the agent)"
   $ANSIBLE ansible/playbooks/cpu-manager.yml -e cpu_manager_policy="$1"
   current_policy=$1
+  wait_platform
 }
 
 noise() {  # on|off

@@ -41,6 +41,8 @@ def main():
     ap.add_argument("--nginx-count", type=int, default=2)
     ap.add_argument("--lb-hourly", type=float, default=0.0,
                     help="NLB fixed $/h for your region (AWS pricing page, Elastic Load Balancing); LCU charges are extra")
+    ap.add_argument("--spot-scope", choices=["agents", "all"], default="agents",
+                    help="agents: only inference nodes on Spot, server and NGINX On-Demand (the dev setup); all: everything on Spot")
     ap.add_argument("--utilization", type=float, default=1.0, help="share of the hour the agents are busy (0-1]")
     ap.add_argument("--slo-p95", type=float, default=None, help="mark rows whose p95 latency (s) breaks the SLO")
     ap.add_argument("--out", default=None, help="also write the table as CSV")
@@ -66,10 +68,11 @@ def main():
         tokens_per_hour = tps * 3600 * a.utilization * a.agents
         row = {"label": r["label"], "concurrency": r["concurrency"], "tokens_per_s": tps, "p95_s": r.get("p95_s")}
         for market in ("on_demand", "spot"):
+            fixed_market = market if a.spot_scope == "all" else "on_demand"
             cluster = (
                 price(a.agent_type, market) * a.agents
-                + price(a.server_type, market)
-                + price(a.nginx_type, market) * a.nginx_count
+                + price(a.server_type, fixed_market)
+                + price(a.nginx_type, fixed_market) * a.nginx_count
                 + a.lb_hourly
             )
             row[f"{market}_cluster_usd_h"] = round(cluster, 4)

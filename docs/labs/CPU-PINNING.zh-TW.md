@@ -1,6 +1,6 @@
 # CPU pinning：從容器內的執行緒綁定，到 Kubernetes 的獨占核心
 
-> 狀態：Ansible playbook、雜訊鄰居（noisy neighbor）實驗腳本已完成；**實驗數字待實測**。
+> 狀態：Ansible playbook、干擾負載（noisy neighbor）實驗腳本已完成；**實驗數字待實測**。
 
 ## 1. 兩層 pinning
 
@@ -13,7 +13,7 @@
 
 ## 2. 實驗設計
 
-| 組別 | CPU Manager | vLLM QoS | 雜訊鄰居 | 要看什麼 |
+| 組別 | CPU Manager | vLLM QoS | 干擾負載 | 要看什麼 |
 | --- | --- | --- | --- | --- |
 | A | none | Burstable（requests 4／limits 6） | 無 | 基準線 |
 | B | none | Burstable | stress-ng 6 個 worker | 共用核心時，被拖慢多少 |
@@ -29,7 +29,7 @@
 
 ```bash
 export VLLM_API_KEY=... ; source .venv/bin/activate
-make experiments-cpumanager        # 自動切政策（會 drain 節點）、改 vLLM 資源、開關雜訊鄰居、壓測
+make experiments-cpumanager        # 自動切政策（會 drain 節點）、改 vLLM 資源、開關干擾負載、壓測
 # 結果：bench/results/cpumanager.csv
 ```
 

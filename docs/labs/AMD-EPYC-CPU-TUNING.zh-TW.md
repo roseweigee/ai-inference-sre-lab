@@ -206,17 +206,19 @@ kubectl -n llm patch isvc vllm-cpu --type=json -p='[
 
 - **CPU Manager static policy**：
   - Guaranteed QoS（requests = limits，且是整數）的 pod 會拿到**獨佔的核**，用 cpuset 綁死，不和別人共用。
-  - 理論上鄰居再吵也不會影響它。
+  - 理論上，同一台節點上的其他 pod 再怎麼搶 CPU，也不會影響它。
 - **CCX（Core Complex）**：
   - AMD EPYC 把核分成好幾組，每組共用一塊 L3 cache。
   - 執行緒放在同一個 CCX 裡，L3 命中率比較高；跨 CCX 要經過 Infinity Fabric，延遲比較高。
 
-| 案例 | CPU Manager | QoS | 綁核 | 鄰居 |
+**干擾負載**（業界叫 noisy neighbor）：同一台節點上、跟 vLLM 搶 CPU 的其他 pod。這裡用 `stress-ng` 開 6 個 CPU 滿載的 worker 來模擬，對應真實環境裡共用節點的批次任務或其他服務。
+
+| 案例 | CPU Manager | QoS | 綁核 | 干擾負載 |
 |---|---|---|---|---|
-| A | none | Burstable 4/6 | 0-5 | 安靜 |
-| B | none | Burstable 4/6 | 0-5 | 吵（stress-ng） |
+| A | none | Burstable 4/6 | 0-5 | 無 |
+| B | none | Burstable 4/6 | 0-5 | 有（stress-ng） |
 | C | static | Guaranteed 6/6 | auto | 吵 |
-| D | static | Guaranteed 6/6 | auto | 安靜 |
+| D | static | Guaranteed 6/6 | auto | 無 |
 
 **預期**：B 比 A 慢很多（共享核被搶），C 和 D 差不多（獨佔核不受影響）。
 
@@ -232,12 +234,12 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 
 設定：c=8、每個案例 80 個請求、先暖機 16 個請求不算。壓測工具是跑在 k3s-server 上的 Job，不經過筆電網路。throttled 是**只在壓測期間**取 `cpu.stat` 差值算出來的。
 
-| 案例 | Policy | QoS | 實際 cpuset | OMP 執行緒 | 鄰居 | tok/s | p50 (s) | p95 (s) | throttled |
+| 案例 | Policy | QoS | 實際 cpuset | OMP 執行緒 | 干擾負載 | tok/s | p50 (s) | p95 (s) | throttled |
 |---|---|---|---|---|---|---|---|---|---|
-| A | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 安靜 | 162.23 | 6.367 | 6.484 | 89.0% |
+| A | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 無 | 162.23 | 6.367 | 6.484 | 89.0% |
 | B | none | Burstable 4/6 | 0-7（共享） | 0–5（6 條） | 吵 | 172.20 | 5.972 | 6.049 | 79.2% |
 | C | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 吵 | 208.94 | 4.881 | 5.060 | 29.3% |
-| D | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 安靜 | **212.15** | **4.818** | **4.881** | **28.2%** |
+| D | static | Guaranteed 6/6 | **1-6（獨佔）** | 1–5（5 條） | 無 | **212.15** | **4.818** | **4.881** | **28.2%** |
 
 80 個請求全部成功，4 個案例都沒有錯誤。
 
@@ -249,7 +251,7 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 **結果 1：static + Guaranteed 大勝。**
 
 - D 對 A：吞吐量 **+30.8%**，p50 **−24.3%**，p95 **−24.7%**。
-- C 對 B（都有吵鄰居）：吞吐量 +21.3%。
+- C 對 B（都有干擾負載）：吞吐量 +21.3%。
 - throttling 從 79–89% 降到 28–29%。
 
 **為什麼**：關鍵在 cpuset 改變了 vLLM「看到」的 CPU 數量。
@@ -258,15 +260,15 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 2. static policy 時，kubelet 給 Guaranteed pod **獨佔的 1-6**（CPU 0 是 `reserved-cpus`，留給系統和 k3s）。vLLM 的 auto 模式看到只有 6 顆，自己切成「**5 條 OMP 推論執行緒（1–5）+ 1 顆（6）給 API server**」。總需求剛好塞進配額，throttling 大幅下降。
 3. 獨佔核也代表其他 pod 不會被排到 1-6，OMP 執行緒不會被搬來搬去，L1/L2 cache 比較熱。
 
-**結果 2：吵鄰居在這兩種設定下都沒造成明顯影響。**
+**結果 2：干擾負載在這兩種設定下都沒造成明顯影響。**
 
-- C 對 D 只差 1.5%，符合「獨佔核不受鄰居影響」的預期。
+- C 對 D 只差 1.5%，符合「獨佔核不受其他 pod 影響」的預期。
 - 但 **B 也沒有比 A 慢，反而快了 6%**，這跟預期（B 會慢很多）不符。原因：
-  - 鄰居 `stress-ng` 開 6 個 worker，但 `requests` 只有 **100m**。vLLM 的 requests 是 4 CPU。
+  - 干擾負載 `stress-ng` 開 6 個 worker，但 `requests` 只有 **100m**。vLLM 的 requests 是 4 CPU。
   - CPU 不夠分時，Linux CFS 按 `cpu.weight`（由 requests 換算）分配，比例大約 4000 : 100，vLLM 幾乎拿到它要的全部 CPU。
-  - 所以在 policy none 下，**requests 已經在保護 vLLM**。真正拖慢它的是自己的 limit 造成的 throttling，不是鄰居。
+  - 所以在 policy none 下，**requests 已經在保護 vLLM**。真正拖慢它的是自己的 limit 造成的 throttling，不是干擾負載。
   - B 比 A 快的 6% 落在量測誤差內：上午同樣是 A 的設定跑出 179.01，下午只有 162.23。
-- **要讓吵鄰居真的影響 policy none 的 pod**，鄰居的 requests 要接近對方（例如也是 4 CPU）。這是下一輪可以補的實驗。
+- **要讓干擾負載真的影響 policy none 的 pod**，它的 requests 要接近對方（例如也是 4 CPU）。這是下一輪可以補的實驗。
 
 **結果 3：CPU 0 的保留是有作用的。** D 的 cpuset 是 1-6 而不是 0-5，表示 `reserved-cpus=0` 生效，系統程序、kubelet、kube-proxy 和網路中斷不會跟推論執行緒搶同一顆核。
 
@@ -339,7 +341,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
    - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
    - 平行運算要等最慢的那條，所以損失被放大。
    - 應用層手動綁核只解決一半；**CPU Manager static + Guaranteed** 讓應用看到正確的 CPU 數量，才真正解決：throttling 89% → 28%，吞吐量 +31%。
-2. **requests 和 limits 的作用不一樣**：requests 決定 CPU 不夠分時的權重（保護你不被鄰居搶），limits 決定你最多能用多少（用太多會被 throttle）。這次真正傷效能的是自己的 limit，不是鄰居。
+2. **requests 和 limits 的作用不一樣**：requests 決定 CPU 不夠分時的權重（保護你不被同節點的其他 pod 搶），limits 決定你最多能用多少（用太多會被 throttle）。這次真正傷效能的是自己的 limit，不是其他 pod。
 3. **先看硬體拓撲再設計實驗**：m7a.2xlarge 的 8 個 vCPU 都是實體核、共用一塊 L3，所以「跨 CCX」在這個機型上根本不存在。
 4. **量測紀律**：
    - 暖機要丟掉。
@@ -362,6 +364,6 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 - [x] CPU Manager static vs none（§4）。
 - [ ] 用 AMD uProf / `perf` 做 profiling：看 vLLM 的熱點函式、IPC、cache miss，確認瓶頸是計算還是記憶體頻寬。
 - [ ] CCX 實驗：需要 m7a.4xlarge 以上（等 Spot 配額）。
-- [ ] 吵鄰居實驗加強：鄰居 requests 拉到 4 CPU，驗證 policy none 下的干擾。
+- [ ] 干擾負載實驗加強：把它的 requests 拉到 4 CPU，驗證 policy none 下的干擾。
 - [ ] Burstable 下試 `VLLM_CPU_OMP_THREADS_BIND=0-4`，對照 static 的「5+1」是不是同樣效果。
 - [ ] 同一套測試換 Intel（m7i）和 Graviton（m7g），比較每百萬 token 成本。

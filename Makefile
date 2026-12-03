@@ -119,9 +119,12 @@ cpu-manager:
 experiments-cpumanager:
 	./bench/experiments-cpumanager.sh
 
-.PHONY: cpu-topology experiments-ccx
+.PHONY: cpu-topology experiments-ccx grafana-sustained
 cpu-topology:
 	./bench/cpu-topology.sh
 
 experiments-ccx:
 	./bench/experiments-ccx.sh
+
+grafana-sustained:
+	./bench/grafana-sustained.sh

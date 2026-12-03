@@ -50,7 +50,8 @@ resource "aws_vpc_security_group_ingress_rule" "admin_api" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "from_ingress" {
-  count                        = var.ingress_security_group_id == null ? 0 : 1
+  # count must be known at PLAN time; the SG id is only known after apply, so a separate bool decides
+  count                        = var.allow_nodeports_from_ingress ? 1 : 0
   security_group_id            = aws_security_group.nodes.id
   referenced_security_group_id = var.ingress_security_group_id
   ip_protocol                  = "tcp"

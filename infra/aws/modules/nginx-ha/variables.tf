@@ -2,6 +2,15 @@ variable "name" {
   type = string
 }
 
+variable "short_name" {
+  description = "Short prefix for names AWS limits to 32 characters (load balancer, target groups)"
+  type        = string
+  validation {
+    condition     = length(var.short_name) <= 24
+    error_message = "short_name must be 24 characters or fewer (suffixes like -tg-443 are added)."
+  }
+}
+
 variable "vpc_id" {
   type = string
 }

@@ -52,6 +52,7 @@ module "backups" {
 module "ingress" {
   source               = "../../modules/nginx-ha"
   name                 = local.name
+  short_name           = "aisre-prod"
   vpc_id               = module.network.vpc_id
   vpc_cidr             = module.network.vpc_cidr
   subnet_ids           = module.network.public_subnet_ids
@@ -62,17 +63,18 @@ module "ingress" {
 }
 
 module "cluster" {
-  source                    = "../../modules/k3s-cluster"
-  name                      = local.name
-  vpc_id                    = module.network.vpc_id
-  subnet_ids                = module.network.public_subnet_ids
-  admin_cidrs               = var.admin_cidrs
-  ssh_public_key            = var.ssh_public_key
-  agent_count               = 2 # spare capacity: the node-down drill showed one agent is a single point of failure
-  gpu_agent_count           = var.gpu_agent_count
-  use_spot                  = false # on-demand for the API server and baseline capacity
-  ingress_security_group_id = module.ingress.security_group_id
-  backup_bucket_arn         = module.backups.arn
+  source                       = "../../modules/k3s-cluster"
+  name                         = local.name
+  vpc_id                       = module.network.vpc_id
+  subnet_ids                   = module.network.public_subnet_ids
+  admin_cidrs                  = var.admin_cidrs
+  ssh_public_key               = var.ssh_public_key
+  agent_count                  = 2 # spare capacity: the node-down drill showed one agent is a single point of failure
+  gpu_agent_count              = var.gpu_agent_count
+  use_spot                     = false # on-demand for the API server and baseline capacity
+  allow_nodeports_from_ingress = true
+  ingress_security_group_id    = module.ingress.security_group_id
+  backup_bucket_arn            = module.backups.arn
 }
 
 module "finops" {

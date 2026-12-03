@@ -93,7 +93,7 @@ resource "aws_instance" "nginx" {
 
 # ---------- NLB ----------
 resource "aws_lb" "this" {
-  name                             = "${var.name}-nlb"
+  name                             = "${var.short_name}-nlb" # AWS limit: 32 characters
   load_balancer_type               = "network"
   internal                         = false
   subnets                          = var.subnet_ids
@@ -103,7 +103,7 @@ resource "aws_lb" "this" {
 
 resource "aws_lb_target_group" "tcp" {
   for_each             = toset(["80", "443"])
-  name                 = "${var.name}-nginx-${each.value}"
+  name                 = "${var.short_name}-tg-${each.value}" # AWS limit: 32 characters
   port                 = tonumber(each.value)
   protocol             = "TCP" # TLS passes through; NGINX terminates it
   vpc_id               = var.vpc_id

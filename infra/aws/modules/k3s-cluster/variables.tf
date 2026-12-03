@@ -60,6 +60,12 @@ variable "server_use_spot" {
   default     = false
 }
 
+variable "allow_nodeports_from_ingress" {
+  description = "Open NodePorts to ingress_security_group_id (a plain bool: count cannot depend on an id known only after apply)"
+  type        = bool
+  default     = false
+}
+
 variable "ingress_security_group_id" {
   description = "Security group of the NGINX tier allowed to reach NodePorts (null = none)"
   type        = string

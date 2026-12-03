@@ -161,6 +161,21 @@ kubectl -n llm patch isvc vllm-cpu --type=json -p='[
 ![bind 0-5 第一次](img/aws/15-bench-bind-0-5.png)
 ![bind 0-5 第二次](img/aws/18-bench-bind-0-5-rerun.png)
 
+**先說明三種設定是什麼**
+
+| 設定 | 是什麼 | 在這次實驗裡的意思 |
+|---|---|---|
+| **① auto** | vLLM 自己決定要開幾條 OpenMP 推論執行緒、綁在哪幾顆核上（環境變數 `VLLM_CPU_OMP_THREADS_BIND=auto`） | 預設值。vLLM 看到整台機器有 8 顆核，就開了 7 條執行緒，留 1 顆給自己的 API server。但 container 只被允許用 6 顆核的 CPU 時間，所以配額不夠用 |
+| **② bind 0-5** | 手動指定只用 0 到 5 號核，也就是 6 條執行緒（`VLLM_CPU_OMP_THREADS_BIND=0-5`） | 上午的「應用層修正」：讓執行緒數等於 CPU limit。pod 的 QoS 還是 **Burstable**，CPU 和其他 pod 共用 |
+| **③ static + Guaranteed** | Kubernetes 的兩個設定一起用：kubelet 的 **CPU Manager static policy**，加上 pod 的 **Guaranteed QoS** | 下午的「kubelet 層修正」：kubelet 直接把 1 到 6 號核獨佔給這個 pod，其他 pod 不能用。vLLM 只看得到這 6 顆，自己算出「5 條推論執行緒 + 1 顆給 API server」 |
+
+幾個相關名詞：
+
+- **CPU limit 與 CFS quota**：`limits.cpu: 6` 的意思不是「只能用 6 顆核」，而是「每 100 毫秒最多用 600 毫秒的 CPU 時間」。Linux 的 CFS 排程器負責算這個配額，用完了就把整個 container 暫停到下一個 100 毫秒，這就叫 **throttling**。
+- **QoS 等級**：Kubernetes 依 requests 和 limits 把 pod 分成三級。**Guaranteed**：每個容器的 requests 等於 limits。**Burstable**：有設 requests 但跟 limits 不同，這次是 requests 4、limits 6。BestEffort：完全沒設。
+- **CPU Manager static policy**：kubelet 預設（none）讓所有 pod 共用全部的核，只用 CFS 配額限制總量。改成 static 之後，**Guaranteed 而且 CPU 是整數**的 pod 會拿到專屬的核（cpuset），不再跟別人共用。CPU 0 被設成 `reserved-cpus`，留給系統和 k3s。
+- **cpuset / `Cpus_allowed_list`**：一個程序被允許在哪幾顆核上執行。① 和 ② 是 `0-7`（看得到整台），③ 是 `1-6`（只看得到自己的 6 顆）。
+
 **Grafana：三種設定的持續壓測對比**（同一個面板、同樣的 15 分鐘視窗）
 
 ![三種設定的 Grafana 對比](img/aws/24-grafana-three-configs.png)

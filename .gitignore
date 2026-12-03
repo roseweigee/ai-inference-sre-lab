@@ -11,3 +11,4 @@ infra/aws/**/*.tfstate*
 infra/aws/**/terraform.tfvars
 infra/aws/**/backend.hcl
 infra/aws/**/tfplan
+docs/pdf/*.pdf

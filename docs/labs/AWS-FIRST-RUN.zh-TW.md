@@ -51,18 +51,20 @@ Grafana 和 vLLM log 是 UTC，所以截圖上的 04:xx 就是台灣的 12:xx。
 ## 2. 最後建出來的環境
 
 ```
-                Internet
-                    │  HTTPS 443（self-signed）
-          ┌─────────┴─────────┐
-          │ nginx-1  nginx-2  │  t4g.small ×2（ARM, On-Demand）
-          └─────────┬─────────┘  ← 新帳號還不能建 NLB，暫時直接打 nginx-1
-                    │  NodePort
-   ┌────────────────┴────────────────┐
-   │ k3s-server   m7a.xlarge  On-Demand │  control-plane + Vault + 監控
-   │ k3s-agent-1  m7a.2xlarge Spot      │  vLLM（AMD EPYC Genoa, 8 vCPU）
-   └─────────────────────────────────┘
-          VPC 10.20.0.0/16，ap-northeast-1
+                     Internet
+                        |  HTTPS 443 (self-signed)
+             +----------+----------+
+             |  nginx-1   nginx-2  |   t4g.small x2 (ARM, On-Demand)
+             +----------+----------+   no NLB yet -> clients hit nginx-1
+                        |  NodePort
+   +--------------------+--------------------+
+   | k3s-server   m7a.xlarge   On-Demand     |  control-plane, Vault, monitoring
+   | k3s-agent-1  m7a.2xlarge  Spot          |  vLLM (AMD EPYC Genoa, 8 vCPU)
+   +-----------------------------------------+
+            VPC 10.20.0.0/16, ap-northeast-1
 ```
+
+新帳號還不能建 NLB（見 §3.5），所以暫時直接打 nginx-1。
 
 | 項目 | 值 |
 |---|---|
@@ -217,7 +219,7 @@ curl -sk "$ENDPOINT" -H "Authorization: Bearer $VLLM_API_KEY" \
   - 新的等舊的讓位，舊的等新的 Ready，形成死結。
 - **修法**：手動刪掉舊 pod。舊 ReplicaSet 又補了一個 pod，那個也 Pending，等 rollout 完成後被清掉。
 - **自動化**：`bench/lib.sh` 的 `wait_rollout` 會偵測「新 pod 連續 3 次 Pending」，然後自動刪掉舊 hash 的 pod。
-- **面試講法**：
+- **正式環境的做法**：
   - 單節點或剩餘容量不足時，rolling update 的 surge 策略會死結。
   - 正式環境的解法是留 headroom（N+1 容量），或對這類工作負載改用 `Recreate` 策略，接受短暫中斷。
 
@@ -372,14 +374,7 @@ make cpu-topology                 # 先看 L3 分組，存到 bench/results/topo
 make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會直接說明並結束
 ```
 
-結果（跑完填入，只填實際數字）：
-
-| 案例 | tok/s | p50 (s) | p95 (s) | QoS | cpuset | throttled |
-|---|---|---|---|---|---|---|
-| A | 未量測 | | | | | |
-| B | 未量測 | | | | | |
-| C | 未量測 | | | | | |
-| D | 未量測 | | | | | |
+狀態：腳本已完成，實驗進行中，結果會補在這一節（只放實際量到的數字）。
 
 ---
 
@@ -437,7 +432,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 ---
 
-## 8. 學到的（可以直接拿去面試講）
+## 8. 學到的
 
 1. **「limit 和執行緒數要對齊」**
    - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
@@ -455,7 +450,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 6. **容量不足時 rolling update 會死結**：留 headroom 或用 Recreate。
 7. **這是 Replatform 不是 Migration**：應用和部署工具不變，只換底層平台。真正的遷移還要搬狀態（Vault 資料、PV），下一步用 Velero 做。
 
-面試時的 STAR 版本（約 1 分鐘）：
+一分鐘摘要（STAR）：
 
 > **S**：把一套原本跑在 GCP 的 LLM 推論 lab 用 Terraform 搬到 AWS，基準測試發現吞吐量比 GCP 低約 17%。
 > **T**：找出原因並修正，要能用數據證明。

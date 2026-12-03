@@ -1,0 +1,59 @@
+# PostgreSQL on the m7a (AMD EPYC 9R14) agent, as the database half of the CPU experiments.
+# bench/pgbench-experiments.sh deploys this, patches the CPU resources per configuration and drives
+# pgbench from the server node. Benchmark only: data lives in an emptyDir and is gone with the pod.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pgbench
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: pgbench
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432, targetPort: 5432 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: pgbench
+spec:
+  replicas: 1
+  strategy: { type: Recreate }        # one agent: the old pod must go before the new one can get its cores
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: k3s-agent-1 }
+      containers:
+        - name: postgres
+          image: postgres:17-bookworm
+          args:
+            - -c
+            - shared_buffers=4GB          # the whole pgbench data set (scale 100, about 1.5 GB) stays in memory
+            - -c
+            - max_connections=200
+            - -c
+            - synchronous_commit=off      # the read-only test does not write; keeps the write test about CPU, not EBS
+            - -c
+            - huge_pages=off
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: postgres, key: password } }   # created by the script, never in git
+          ports: [{ containerPort: 5432 }]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "postgres"] }
+            periodSeconds: 3
+          resources:                      # replaced by the script for each configuration
+            requests: { cpu: "4", memory: 8Gi }
+            limits: { cpu: "4", memory: 8Gi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: shm, mountPath: /dev/shm }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - { name: shm, emptyDir: { medium: Memory, sizeLimit: 1Gi } }

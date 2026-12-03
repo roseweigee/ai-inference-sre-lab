@@ -119,7 +119,7 @@ cpu-manager:
 experiments-cpumanager:
 	./bench/experiments-cpumanager.sh
 
-.PHONY: cpu-topology experiments-ccx grafana-sustained profile-load experiments-blocktime
+.PHONY: cpu-topology experiments-ccx grafana-sustained profile-load experiments-blocktime pgbench
 cpu-topology:
 	./bench/cpu-topology.sh
 
@@ -134,3 +134,6 @@ profile-load:
 
 experiments-blocktime:
 	./bench/experiments-blocktime.sh
+
+pgbench:
+	./bench/pgbench-experiments.sh

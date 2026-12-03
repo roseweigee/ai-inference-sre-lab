@@ -25,6 +25,7 @@ vLLM 在 CPU 上做推論時，用 OpenMP 開多條執行緒平行計算。Kuber
 2. **應用層修正**：手動綁 6 條，吞吐量 150.65 → 179.01 tok/s。但改進量測方法後發現 throttling 仍有 79–98.5%，治標不治本。
 3. **kubelet 層修正**：開 CPU Manager static policy + Guaranteed QoS，pod 拿到 6 顆獨佔核。vLLM 看到正確的 CPU 數量，自己切成「5 條推論執行緒 + 1 顆給 API server」。throttling 降到 **28–36%**（短測 28%，持續 8 分鐘 36%），連續壓測 8 分鐘的吞吐量 **213.05 tok/s**，比同樣條件下的應用層修正（179.79）高 **18.5%**。
 4. **Profiling（perf + flame graph）**：修正後 vLLM pod 用了 5.97 顆 CPU，仍頂在配額 6；其中約 24% 花在 OpenMP 執行緒空轉（整台 11.5%）和 `sched_yield` 忙等（6.9%），而不是計算。`KMP_BLOCKTIME` 實驗證實這是剩下 35.7% throttling 的主要來源：關掉空轉後 throttling 降到 0，但吞吐量反而少 12%，所以這 36% 不是瓶頸（§5.6）。
+5. **同一套方法用在 PostgreSQL**：配額同樣 4 顆，連線數多到用滿配額時（32 clients），Burstable 的 throttling 97%，改用 CPU Manager 獨佔核後降到 26%，吞吐量 **+10.2%**（89,571 → 98,723 tps），每筆交易的 CPU 時間 45.0 → 40.5 µs（§6）。
 
 ---
 
@@ -295,7 +296,7 @@ make experiments-ccx              # 同 CCX vs 跨 CCX；只有一組 L3 時會�
 - 切換 policy 要 drain 節點，而且要刪掉 kubelet 的 `cpu_manager_state`，所以只適合在節點建立時就決定好，不適合線上頻繁切換。
 - 適合：延遲敏感、CPU 密集、長時間佔用的工作負載，像推論服務。不適合：大量小型、突發性的服務。
 
-**每百萬 token 成本**（同 §8.1 的配置，每小時 US\$0.5874）：
+**每百萬 token 成本**（同 §9.1 的配置，每小時 US\$0.5874）：
 
 | 設定 | tok/s | 每 1M token |
 |---|---|---|
@@ -387,7 +388,7 @@ make profile-load
 | context-switches | 329,817 | 每秒約 5,500 次 |
 | cpu-migrations | 9,824 | 每秒約 160 次 |
 
-IPC 1.18 不算高，但這是整台平均，裡面有 18% 的時間在空轉，所以**不能直接拿來判斷 GEMM 是受限於計算還是記憶體頻寬**。要回答這題，要把空轉拿掉以後只量 Worker 的計算執行緒，或用 AMD uProf 看各函式的 IPC 和 L3 miss（§10）。
+IPC 1.18 不算高，但這是整台平均，裡面有 18% 的時間在空轉，所以**不能直接拿來判斷 GEMM 是受限於計算還是記憶體頻寬**。要回答這題，要把空轉拿掉以後只量 Worker 的計算執行緒，或用 AMD uProf 看各函式的 IPC 和 L3 miss（§11）。
 
 ### 5.5 解讀：剩下的 throttling 從哪來
 
@@ -477,7 +478,78 @@ envs_dict["KMP_BLOCKTIME"] = os.environ.get("VLLM_KMP_BLOCKTIME", "5")
 
 ---
 
-## 6. 跟 GCP 比
+## 6. 同一套方法用在資料庫：PostgreSQL（`make pgbench`）
+
+§3–§5 的結論是「平行度要和 CPU 配額對齊」。這一節換成資料庫，看同一個結論是否成立：同一台 m7a.2xlarge（EPYC 9R14）、同一個 CPU Manager static policy、同樣量吞吐量、延遲、throttling，最後再跑 perf。
+
+### 6.1 設計
+
+- **負載**：pgbench 的唯讀測試（`-S`），每筆交易是一次主鍵查詢。資料用 scale 100（1000 萬筆，約 1.5 GB），全部放在 `shared_buffers=4GB` 裡，不碰磁碟，所以結果由 CPU 決定。
+- **用戶端**：pgbench 以 Job 的形式跑在 k3s-server（另一台機器），不在被測的節點上搶 CPU。
+- **為了騰出核心**：先刪掉 vLLM（它占了 6 顆獨佔核，整台只有 8 顆）。
+- **兩種設定，CPU 配額一樣都是 4 顆**：
+
+| 設定 | requests / limits | 能跑在哪些核 | 配額 |
+|---|---|---|---|
+| Burstable | 2 / 4 | 共享池 0-7（8 顆都能用） | 每 100 ms 400 ms |
+| Guaranteed | 4 / 4 | CPU Manager 分到的獨佔核 1-4 | 每 100 ms 400 ms |
+
+  兩邊能用的 **CPU 時間**一樣多，差別只在**能用哪些核**。
+- **掃描並行連線數**：1、2、4、8、16、32，各跑 45 秒，前面先暖機 15 秒。PostgreSQL 每個連線是一個獨立的程序，連線數就是可以同時跑的程序數。
+- 資料庫密碼由腳本在叢集內隨機產生，存在 Secret 裡，不進 repo。
+
+### 6.2 結果
+
+![PostgreSQL：Burstable vs Guaranteed](img/aws/29-pgbench-burstable-vs-guaranteed.png)
+
+| clients | Burstable tps | Guaranteed tps | Burstable 延遲 | Guaranteed 延遲 | Burstable throttling | Guaranteed throttling | 用掉的 CPU（B / G） |
+|---|---|---|---|---|---|---|---|
+| 1 | 6,902 | 7,097 | 0.145 ms | 0.141 ms | 0% | 0% | 0.21 / 0.21 顆 |
+| 2 | 13,837 | 14,010 | 0.145 | 0.143 | 0% | 0% | 0.40 / 0.39 |
+| 4 | 26,572 | 26,652 | 0.151 | 0.150 | 0% | 0% | 0.82 / 0.82 |
+| 8 | 49,570 | 49,320 | 0.161 | 0.162 | 0% | 0% | 1.64 / 1.61 |
+| 16 | **84,394** | 81,809 | **0.190** | 0.196 | 0.9% | 0% | 3.25 / 3.13 |
+| 32 | 89,571 | **98,723** | 0.357 | **0.324** | **97.0%** | 26.1% | 4.03 / 4.00 |
+
+（原始資料：`bench/results/pgbench.csv`）
+
+### 6.3 解讀
+
+**1. 配額還沒用滿時（1–16 clients），兩邊幾乎一樣。**
+- 每個連線大部分時間在等網路來回（用戶端在另一台機器），每筆交易只用掉約 30 µs 的 CPU，所以 16 個連線也才用 3.1–3.3 顆。
+- 16 clients 時 Burstable 略快 3%：它可以把程序分散到 8 顆核上，排隊比較少；Guaranteed 只有 4 顆核。**配額沒滿時，多一點可用的核是好處。**
+
+**2. 配額用滿時（32 clients），Guaranteed 多做了 10.2% 的工作。**
+- 兩邊都用掉了 4.0 顆 CPU，但 Guaranteed 每秒多處理 9,152 筆交易，平均延遲少 9%。
+- 換算成每筆交易花的 CPU 時間：Burstable **45.0 µs**，Guaranteed **40.5 µs**。同樣的工作，Burstable 多花了 11% 的 CPU。
+- 原因和 vLLM 的 98.5% 是同一件事：32 個程序可以同時散在 8 顆核上跑，每 100 ms 的 400 ms 配額大約 50 ms 就燒完，剩下的時間整個 pod 被暫停（throttling **97%**）。程序在 8 顆核之間跳來跳去，快取也比較冷。Guaranteed 最多同時只有 4 顆核在跑，永遠不會「提早燒完」，只在週期邊界偶爾碰到上限（26%）。
+
+**3. 結論：「平行度要和配額對齊」在資料庫上也成立，但只在配額用滿時才重要。**
+
+| | vLLM（LLM 推論） | PostgreSQL（OLTP 唯讀） |
+|---|---|---|
+| 平行度來源 | OpenMP 執行緒數 | 連線數（一個連線一個程序） |
+| 問題出現時 | 一直都在滿載 | 連線數多到把配額用滿時 |
+| Burstable / 未對齊的 throttling | 98.5% | 97.0% |
+| 改成獨佔核後 | 35.7%，吞吐量 +18.5% | 26.1%，吞吐量 +10.2% |
+
+**給資料庫維運的實務建議**：
+- **連線池大小要對齊 CPU 配額**：用 PgBouncer 這類連線池把同時執行的查詢數限制在接近核心數，效果和 Guaranteed 類似，而且不需要 CPU Manager。
+- **重要的資料庫用 Guaranteed QoS**：在負載尖峰（配額用滿）時，獨佔核能多擠出約 10% 的吞吐量、延遲也比較穩。
+
+### 6.4 Profiling：16 clients、Guaranteed
+
+{{PG_PROFILE}}
+
+### 6.5 限制
+
+- 每個點只跑一次，每次 45 秒。16 clients 的 3% 差距在雜訊範圍內；32 clients 的 10% 和 throttling 97% vs 26% 的差距大很多，結論方向可信。
+- 用戶端在 k3s-server（4 vCPU）上，32 個連線時用戶端本身可能也接近飽和；但兩種設定用同一個用戶端，比較仍然公平。
+- 只測了唯讀。寫入會碰到 EBS 和 WAL，結果會受磁碟影響，那是另一個實驗。
+
+---
+
+## 7. 跟 GCP 比
 
 | 環境 | 機型 | c=8 tok/s | p50 (s) |
 |---|---|---|---|
@@ -489,7 +561,7 @@ envs_dict["KMP_BLOCKTIME"] = os.environ.get("VLLM_KMP_BLOCKTIME", "5")
 
 ---
 
-## 7. CCX（L3 拓撲）實驗：這個機型做不了
+## 8. CCX（L3 拓撲）實驗：這個機型做不了
 
 - 原本的設計：同樣 4 條執行緒，放在同一個 CCX 和分散到兩個 CCX，比較 L3 命中率對推論速度的影響。
 - §1.1 的拓撲顯示 m7a.2xlarge 的 8 個 vCPU 全在同一個 CCX，`experiments-ccx.sh` 偵測到只有一組 L3，就直接結束。
@@ -497,9 +569,9 @@ envs_dict["KMP_BLOCKTIME"] = os.environ.get("VLLM_KMP_BLOCKTIME", "5")
 
 ---
 
-## 8. 成本
+## 9. 成本
 
-### 8.1 每百萬 token
+### 9.1 每百萬 token
 
 dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
@@ -522,7 +594,7 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 ---
 
-## 9. 學到的
+## 10. 學到的
 
 1. **「limit 和執行緒數要對齊」**
    - CFS quota 限的是 CPU 時間，不是核數。執行緒比 limit 多，就會每個週期都被 throttle。
@@ -548,13 +620,14 @@ dev 的實際配置：server On-Demand、agent Spot、NGINX ×2 On-Demand。
 
 ---
 
-## 10. 還沒做的
+## 11. 還沒做的
 
 - [x] CPU Manager static vs none（§4）。
 - [x] 用 `perf` 做 profiling（§5，static + Guaranteed）。
 - [x] `make experiments-blocktime`（§5.6）：0 讓 throttling 歸零但吞吐量 −12%，vLLM 預設的 5 是對的。
 - [ ] blocktime 實驗補跑 A2（掛載改過的檔案但不設變數），並每組重複 3 次。
 - [ ] 修正前（auto、Burstable）也跑一次 profiling，比較兩邊的空轉比例。
+- [ ] PostgreSQL：每點重複 3 次；加上寫入測試（TPC-B）；用 PgBouncer 限制連線數，和 Guaranteed 比較效果。
 - [ ] 用 AMD uProf 只量 Worker 執行緒的 IPC、L3 miss，判斷 GEMM 是受限於計算還是記憶體頻寬。
 - [ ] `ONEDNN_JIT_PROFILE=1` 解析 JIT 符號；用 py-spy 確認 EngineCore 的忙等迴圈在哪個 Python 函式。
 - [ ] CCX 實驗：需要 m7a.4xlarge 以上（等 Spot 配額）。

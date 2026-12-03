@@ -1,0 +1,13 @@
+config,clients,tps,latency_avg_ms,throttled_share,cpu_cores_used,qos,cpus_allowed
+burstable,1,6902.499396,0.145,0.000,0.21,Burstable,0-7
+burstable,2,13836.910073,0.145,0.000,0.40,Burstable,0-7
+burstable,4,26572.401804,0.151,0.000,0.82,Burstable,0-7
+burstable,8,49569.578531,0.161,0.000,1.64,Burstable,0-7
+burstable,16,84394.462507,0.190,0.009,3.25,Burstable,0-7
+burstable,32,89570.993703,0.357,0.970,4.03,Burstable,0-7
+guaranteed,1,7096.941414,0.141,0.000,0.21,Guaranteed,1-4
+guaranteed,2,14009.507434,0.143,0.000,0.39,Guaranteed,1-4
+guaranteed,4,26651.768489,0.150,0.000,0.82,Guaranteed,1-4
+guaranteed,8,49320.334164,0.162,0.000,1.61,Guaranteed,1-4
+guaranteed,16,81808.721534,0.196,0.000,3.13,Guaranteed,1-4
+guaranteed,32,98723.468864,0.324,0.261,4.00,Guaranteed,1-4

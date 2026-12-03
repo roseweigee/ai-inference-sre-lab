@@ -6,7 +6,7 @@
 |---|---|
 | 把仁寶 K8s 平台驗收時手動修的規格，寫成 6 條 Kyverno 政策 | requests/limits、probe、不能用 root、只准指定 registry 和固定 tag、必要標籤、新 namespace 自動帶 ResourceQuota + LimitRange |
 | 用 Kyverno CLI 離線測試 | 16 個測試全過：合規的部署通過、每個壞掉的部署被它違反的那條規則抓到、平台 namespace 被排除、新 namespace 產生預設配額 |
-| 寫成端對端腳本與 CI | `make policy-kind` 在本機 kind 上裝 Kyverno、切到 Deny，8 個壞部署應被 admission webhook 拒絕；GitHub Actions 每次改政策都會跑一次 |
+| 端對端（本機 kind）與 CI | `make policy-kind` 實測：namespace 預設值自動產生，合規的部署被接受、壞掉的部署在 admission 時被拒絕；GitHub Actions 每次改政策都會跑一次 |
 
 相關文件：[AMD EPYC 上的 CPU 調校](AMD-EPYC-CPU-TUNING.zh-TW.md)（為什麼這裡**不**強制 CPU limit）、[AWS 平台建置](AWS-PLATFORM.zh-TW.md)。
 
@@ -196,7 +196,8 @@ kubeconfig 寫在 `~/.kube/kind-policy-lab`，不會動到 AWS 叢集用的那�
 
 ## 7. 限制與下一步
 
-- **端對端腳本還沒在真的叢集上跑過**：這份文件寫成時，AWS 叢集已經關閉，工作環境也沒有 Docker。離線測試的 16 項已實際通過；`e2e.sh` 要在本機 `make policy-kind` 或 CI 第一次執行時驗證，結果會補在這一節。
+- **端對端已在本機 kind 上跑過（2026-12-03 21:31）**：namespace 預設值有產生，2 個部署被接受、8 個被拒絕，`all checks passed`。
+- **那次結果裡有一個是假的「通過」**：`privileged` 那個測試部署同時設了 `privileged: true` 和 `allowPrivilegeEscalation: false`，這個組合 Kubernetes API server 自己就不接受（`The Deployment "privileged" is invalid`），根本還沒輪到 Kyverno。腳本只檢查「有沒有被拒絕」，所以沒發現。已修正兩處：測試部署改成只設 `privileged: true`；腳本改成被拒絕的原因必須是 `Policy ...`（來自 Kyverno），不是任何錯誤都算。修正後的版本還要再跑一次確認。
 - Helm chart 版本沒有固定（`KYVERNO_CHART_VERSION` 可以指定）；政策用的是 `policies.kyverno.io/v1`，Kyverno 1.17 之後的版本都支援。
 - registry 允許清單是 lab 用的；在銀行會是唯一一個內部 registry。
 - 下一步：在 lab 的 k3s 上以 Audit 模式跑一次，看現有的 vLLM、監控元件有多少違規，寫成 PolicyReport 的實例；加一條 ImageValidatingPolicy 驗證 image 簽章。

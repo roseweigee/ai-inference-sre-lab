@@ -58,9 +58,10 @@ done
 fail=0
 for f in "$tmp"/*.yaml; do
   name=$(awk '/^  name:/{print $2; exit}' "$f")
-  case $name in good|platform-ns) want=accepted ;; *) want=denied ;; esac
+  # "denied" must come from a Kyverno policy, not from the API server's own validation
+  case $name in good|platform-ns) want=accepted ;; *) want="denied: Policy" ;; esac
   got=$(check_denied "$f")
-  printf '  %-18s want %-8s got %s\n' "$name" "$want" "${got:0:110}"
+  printf '  %-18s want %-14s got %s\n' "$name" "$want" "${got:0:110}"
   [[ "$got" == "$want"* ]] || fail=1
 done
 rm -rf "$tmp"

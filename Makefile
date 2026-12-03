@@ -118,3 +118,10 @@ cpu-manager:
 
 experiments-cpumanager:
 	./bench/experiments-cpumanager.sh
+
+.PHONY: cpu-topology experiments-ccx
+cpu-topology:
+	./bench/cpu-topology.sh
+
+experiments-ccx:
+	./bench/experiments-ccx.sh

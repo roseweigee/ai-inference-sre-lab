@@ -8,6 +8,11 @@ Usage:
   kubectl -n llm port-forward svc/vllm-cpu-predictor 8080:80 &
   export VLLM_API_KEY=$(kubectl -n llm get secret vllm-api-key -o jsonpath='{.data.api-key}' | base64 -d)
   python3 bench/loadtest.py --concurrency 1,2,4,8 --requests 40 --label baseline --out bench/results/baseline.csv
+
+Through the NGINX tier (self-signed TLS):
+  python3 bench/loadtest.py --base-url https://<nginx or NLB> --insecure ...
+
+From inside the cluster (no port-forward, no laptop network in the path): bench/lib.sh run_load
 """
 import argparse
 import asyncio
@@ -31,12 +36,12 @@ async def one_request(client, url, model, max_tokens):
     return elapsed, tokens
 
 
-async def run_level(base, key, model, concurrency, n, max_tokens):
+async def run_level(base, key, model, concurrency, n, max_tokens, verify=True):
     headers = {"Authorization": f"Bearer {key}"}
     sem = asyncio.Semaphore(concurrency)
     results, errors = [], 0
 
-    async with httpx.AsyncClient(base_url=base, headers=headers, timeout=300) as client:
+    async with httpx.AsyncClient(base_url=base, headers=headers, timeout=300, verify=verify) as client:
         async def guarded():
             nonlocal errors
             async with sem:
@@ -75,6 +80,8 @@ async def main():
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--label", default="baseline", help="experiment name, e.g. threads-4-pinned")
     ap.add_argument("--out", default="bench/results/results.csv")
+    ap.add_argument("--insecure", action="store_true",
+                    help="skip TLS certificate verification (the lab NGINX uses a self-signed certificate)")
     a = ap.parse_args()
 
     key = os.environ["VLLM_API_KEY"]
@@ -85,7 +92,7 @@ async def main():
     with out.open("a", newline="") as f:
         w = None
         for c in map(int, a.concurrency.split(",")):
-            row = {"label": a.label, **await run_level(a.base_url, key, a.model, c, a.requests, a.max_tokens)}
+            row = {"label": a.label, **await run_level(a.base_url, key, a.model, c, a.requests, a.max_tokens, verify=not a.insecure)}
             print(row)
             if w is None:
                 w = csv.DictWriter(f, fieldnames=list(row))

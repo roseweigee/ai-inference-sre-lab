@@ -1,73 +1,76 @@
 #!/usr/bin/env bash
 # CPU Manager experiment: does giving vLLM EXCLUSIVE cores protect it from a noisy neighbour?
 #
-#   A  policy=none,   vLLM Burstable (requests 4 / limits 6), no neighbour       → baseline
-#   B  policy=none,   vLLM Burstable,                          noisy neighbour   → how much does sharing hurt?
-#   C  policy=static, vLLM Guaranteed (6 CPUs = requests = limits), noisy neighbour → does isolation help?
+#   A  policy none,   Burstable  (req 4 / limit 6), OMP bound to 0-5, quiet          → baseline
+#   B  policy none,   Burstable  (req 4 / limit 6), OMP bound to 0-5, noisy neighbour → cost of sharing
+#   C  policy static, Guaranteed (GUAR_CPU cores),  OMP auto,         noisy neighbour → does isolation help?
+#   D  policy static, Guaranteed (GUAR_CPU cores),  OMP auto,         quiet          → C vs D = what is left
 #
-# bench/experiments.sh compares OpenMP thread binding INSIDE the container; this one compares how
-# Kubernetes assigns cores TO the container. Results → bench/results/cpumanager.csv (label = A/B/C).
-# Needs: VLLM_API_KEY exported, the venv active, inventory set (switching policy drains the node).
+# Background (2026-12-03, AWS m7a.2xlarge): with policy none the container still sees all 8 CPUs.
+# vLLM's auto binding started 7 OpenMP threads under a 6-CPU quota and was CFS-throttled ~90% of the
+# time; binding to 0-5 recovered +19% throughput. CPU limits cap CPU *time*, not *which* cores.
+# With the static policy a Guaranteed pod with integer CPUs gets a real cpuset, so "auto" sees only
+# its own cores (vLLM then keeps one of them for itself and starts GUAR_CPU-1 threads).
+#
+# Results:  bench/results/cpumanager.csv        (tokens/s, p50, p95 per case)
+#           bench/results/cpumanager-meta.csv   (QoS, cpuset, OMP cores, throttled share per case)
+# Needs:    kubeconfig + ansible inventory for this cluster (switching the policy drains the agent).
+# Runtime:  ~45-60 min (two policy switches, four rollouts with model reloads, warm-up + measured runs).
 set -euo pipefail
-NS=llm
-ISVC=vllm-cpu
-DEPLOY=${ISVC}-predictor
-PORT=18080
+cd "$(dirname "$0")/.."
+source bench/lib.sh
+
+CONC=${CONC:-8}
+REQS=${REQS:-80}
+GUAR_CPU=${GUAR_CPU:-6}           # lower to 5 if the Guaranteed pod stays Pending (other pods' requests)
+CASES=${CASES:-A B C D}
 OUT=bench/results/cpumanager.csv
-CONC=${CONC:-1,4,8}
-REQS=${REQS:-32}
-ANSIBLE="ansible-playbook -i ansible/inventory/hosts.ini"
+META=bench/results/cpumanager-meta.csv
+ANSIBLE="ansible-playbook -i ${INVENTORY:-ansible/inventory/hosts.ini}"
 export ANSIBLE_CONFIG=ansible/ansible.cfg
+current_policy=""
 
-resources() {  # requests_cpu limits_cpu requests_mem limits_mem
-  kubectl -n "$NS" patch isvc "$ISVC" --type=json -p "[
-    {\"op\":\"replace\",\"path\":\"/spec/predictor/containers/0/resources\",\"value\":
-      {\"requests\":{\"cpu\":\"$1\",\"memory\":\"$3\"},\"limits\":{\"cpu\":\"$2\",\"memory\":\"$4\"}}}]"
-  sleep 10
-  kubectl -n "$NS" rollout status deploy/"$DEPLOY" --timeout=900s
-  kubectl -n "$NS" wait isvc/"$ISVC" --for=condition=Ready --timeout=900s
-}
-
-show_cpuset() {  # which cores the vLLM container may run on, and its QoS class
-  pod=$(kubectl -n "$NS" get pod -l serving.kserve.io/inferenceservice=$ISVC -o jsonpath='{.items[0].metadata.name}')
-  echo "QoS: $(kubectl -n "$NS" get pod "$pod" -o jsonpath='{.status.qosClass}')"
-  echo "Cpus_allowed_list: $(kubectl -n "$NS" exec "$pod" -- grep Cpus_allowed_list /proc/1/status | awk '{print $2}')"
-}
-
-run() {  # label
-  pkill -f "port-forward.*${PORT}" || true
-  kubectl -n "$NS" port-forward svc/"$DEPLOY" ${PORT}:80 >/dev/null 2>&1 &
-  sleep 5
-  curl -s -o /dev/null "http://127.0.0.1:${PORT}/v1/completions" \
-    -H "Authorization: Bearer ${VLLM_API_KEY}" -H "Content-Type: application/json" \
-    -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","prompt":"hi","max_tokens":8}'
-  python3 bench/loadtest.py --base-url "http://127.0.0.1:${PORT}" --label "$1" \
-    --concurrency "$CONC" --requests "$REQS" --out "$OUT"
+policy() {  # none|static
+  [ "$current_policy" = "$1" ] && return
+  log "switching kubelet CPU Manager policy to $1 (drains the agent)"
+  $ANSIBLE ansible/playbooks/cpu-manager.yml -e cpu_manager_policy="$1"
+  current_policy=$1
 }
 
 noise() {  # on|off
   if [ "$1" = on ]; then
-    kubectl apply -f bench/noisy-neighbor.yaml
-    kubectl -n "$NS" rollout status deploy/noisy-neighbor --timeout=300s
-    sleep 20   # let stress-ng install and spin up
+    kubectl apply -f bench/noisy-neighbor.yaml >/dev/null
+    kubectl -n "$NS" rollout status deploy/noisy-neighbor --timeout=300s >/dev/null
+    sleep 20   # stress-ng installs, then spins up
+    log "noisy neighbour running"
   else
-    kubectl -n "$NS" delete -f bench/noisy-neighbor.yaml --ignore-not-found
+    kubectl -n "$NS" delete -f bench/noisy-neighbor.yaml --ignore-not-found --wait=true >/dev/null
   fi
 }
 
-echo "=== A: policy none, Burstable, quiet ==="
-$ANSIBLE ansible/playbooks/cpu-manager.yml -e cpu_manager_policy=none
-resources 4 6 8Gi 12Gi; show_cpuset; noise off; run A-none-quiet
+run_case() {
+  case $1 in
+    A) policy none;   set_bind_and_resources 0-5  4 6 8Gi 12Gi; wait_rollout; noise off
+       measure A-none-burstable-quiet  "$CONC" "$REQS" "$OUT" "$META" "none,req4/lim6,bind0-5,quiet" ;;
+    B) policy none;   set_bind_and_resources 0-5  4 6 8Gi 12Gi; wait_rollout; noise on
+       measure B-none-burstable-noisy  "$CONC" "$REQS" "$OUT" "$META" "none,req4/lim6,bind0-5,noisy"; noise off ;;
+    C) policy static; set_bind_and_resources auto "$GUAR_CPU" "$GUAR_CPU" 12Gi 12Gi; wait_rollout; noise on
+       measure C-static-guaranteed-noisy "$CONC" "$REQS" "$OUT" "$META" "static,guaranteed${GUAR_CPU},auto,noisy"; noise off ;;
+    D) policy static; set_bind_and_resources auto "$GUAR_CPU" "$GUAR_CPU" 12Gi 12Gi; wait_rollout; noise off
+       measure D-static-guaranteed-quiet "$CONC" "$REQS" "$OUT" "$META" "static,guaranteed${GUAR_CPU},auto,quiet" ;;
+    *) echo "unknown case $1"; exit 1 ;;
+  esac
+}
 
-echo "=== B: policy none, Burstable, noisy neighbour ==="
-noise on; run B-none-noisy; noise off
+log "cases: $CASES  (concurrency $CONC, $REQS requests each, load generator on $BENCH_NODE)"
+for c in $CASES; do run_case "$c"; done
 
-echo "=== C: policy static, Guaranteed 6 CPUs, noisy neighbour ==="
-$ANSIBLE ansible/playbooks/cpu-manager.yml -e cpu_manager_policy=static
-resources 6 6 12Gi 12Gi; show_cpuset; noise on; run C-static-noisy; noise off
-
-# leave the cluster as it was
-$ANSIBLE ansible/playbooks/cpu-manager.yml -e cpu_manager_policy=none
-resources 4 6 8Gi 12Gi
-pkill -f "port-forward.*${PORT}" || true
-echo "Done → $OUT  (compare tokens_per_s and p95_s of A, B, C)"
+log "restoring: policy none, vLLM as in k8s/kserve/vllm-isvc.yaml"
+noise off
+policy none
+kubectl apply -f k8s/kserve/vllm-isvc.yaml >/dev/null
+wait_rollout
+echo
+column -s, -t < "$OUT" | tail -n "$(( $(wc -w <<<"$CASES") + 1 ))"
+echo
+column -s'|' -t < "$META"

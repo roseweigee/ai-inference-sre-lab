@@ -1,4 +1,4 @@
-"""Draw where the 8 vCPUs went during the auto run (numbers read off flamegraph-auto-20261203.svg)."""
+"""Draw where the 8 vCPUs went during the static + Guaranteed run (numbers read off flamegraph-static-20261203.svg)."""
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -33,8 +33,8 @@ ax.text(6.08, -0.2, "← CPU limit = 6", fontsize=10, color="#18232f")
 ax.set_xlim(0, 8)
 ax.set_yticks([])
 ax.set_xlabel("vCPU 顆數（m7a.2xlarge 共 8 顆）")
-ax.set_title("auto 設定、c=8 負載下，8 顆 vCPU 的時間花在哪（perf record 30 秒、23,760 個樣本）", fontsize=11)
+ax.set_title("static + Guaranteed、c=8 負載下，8 顆 vCPU 的時間花在哪（perf record 30 秒、23,760 個樣本）", fontsize=11)
 for s in ("top", "right", "left"):
     ax.spines[s].set_visible(False)
 fig.tight_layout()
-fig.savefig("docs/labs/img/aws/26-cpu-breakdown-auto.png")
+fig.savefig("docs/labs/img/aws/26-cpu-breakdown-static.png")

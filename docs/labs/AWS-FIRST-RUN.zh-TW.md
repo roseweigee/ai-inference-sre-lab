@@ -575,6 +575,31 @@ inference_namespace: llm
 - **`wait: true`**：等 Helm release 的資源都 Ready 才回傳，下一個元件才不會撞到「依賴還沒起來」。
 - **`retries` / `until`**：記錄在程式碼註解裡的真實問題。KServe chart 第一次安裝時，cert-manager 還沒把 CA 寫進 webhook 設定，會報 `unable to parse bytes as PEM block`，等 20 秒重試就好。用重試處理已知的競爭，而不是叫人手動重跑。
 
+**跑完之後叢集裡有什麼**（`kubectl get pods -A`，15:16 實測）：
+
+![make cluster + make stack 跑完後的所有 pod](img/aws/23-all-pods-after-ansible.png)
+
+這 21 個 pod **沒有一個是手動 `kubectl apply` 或 `helm install` 建的**，全部來自兩個 Ansible 指令：
+
+| 命名空間 | Pod | 由誰建立 |
+|---|---|---|
+| kube-system | coredns、local-path-provisioner、metrics-server | `make cluster`（site.yml）裝 k3s 時，k3s 內建附帶 |
+| monitoring | prometheus、alertmanager、grafana、operator、kube-state-metrics、node-exporter ×2 | `make stack` → Helm chart kube-prometheus-stack |
+| monitoring | loki、loki-gateway、loki-canary、promtail ×2 | `make stack` → Helm chart Loki + Promtail |
+| vault | vault-0 | `make stack` → Helm chart Vault（dev mode） |
+| cert-manager | cert-manager、cainjector、webhook | `make stack` → Helm chart cert-manager |
+| kserve | kserve-controller-manager | `make stack` → Helm chart KServe（RawDeployment） |
+| llm | vllm-cpu-predictor | `make stack` → 套用 InferenceService，KServe controller 再依它產生 Deployment |
+
+幾個值得注意的地方：
+
+- **DaemonSet 會自動每個節點一份**：node-exporter 和 promtail 各有 2 個，因為叢集有 2 個節點（server + agent）。Ansible 只裝一次 chart，副本數由 Kubernetes 決定。
+- **vLLM 不是 Ansible 直接建的**：Ansible 只送出一個 `InferenceService`（「我要一個 vLLM 推論服務」），由 KServe controller 翻譯成 Deployment、Service。這就是 Operator 模式：宣告想要的結果，由 controller 負責達成。
+- **AGE 只有 12–18 分鐘**：不是剛裝好，而是下午的 CPU Manager 實驗 drain 了 agent 好幾次，pod 被重新排程。vLLM 的 `78449c779f` 是實驗結束後還原回原本設定的版本。
+- **全部 `Running`、`RESTARTS 0`**：drain 和還原之後，平台元件都自己恢復了，不需要人工介入。
+
+**重建一次的成本**：`make aws-destroy` 之後，下次只要 `make aws-apply → inventory-aws → cluster → kubeconfig → stack`，同樣這 21 個 pod 會一模一樣地回來。這就是把基礎設施和平台都寫成程式碼的價值：環境可以隨時丟掉、隨時重建，不怕「只有某台機器上手動改過的設定」。
+
 #### (5) `vault-secret.yml`：Vault 是 API key 的唯一來源
 
 ```yaml
